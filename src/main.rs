@@ -9,7 +9,7 @@ use std::{
 };
 
 use anyhow::{Context, anyhow};
-use commands::Command;
+use commands::{Command, Parsed};
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -72,6 +72,9 @@ fn print_help() {
     println!("      faster | slower | tabnext | tabprev | desktop | refresh | lock");
     println!("  voice-cmd wav <файл.wav>  распознать WAV (16 кГц, моно, PCM16) без выполнения");
     println!("  voice-cmd -h | --help     показать эту справку\n");
+    println!("Команды принимаются только после слова-активатора «Рэм» (оно же в одной фразе:");
+    println!("«Рэм, пауза»). Активация действует 5 с, после команды закрывается — это защищает");
+    println!("от речи из фильмов и роликов.\n");
     println!("Голосовые команды:");
     println!("  «перемотай» / «назад»       ±10 с (стрелки ←/→ в активное окно)");
     println!("  «пауза»                     play/pause");
@@ -110,9 +113,11 @@ fn transcribe_wav(path: &str) -> anyhow::Result<()> {
     let t = Instant::now();
     let text = recognizer.transcribe(&pcm)?;
     println!("«{}» ({} мс)", text.trim(), t.elapsed().as_millis());
-    match commands::parse(&text) {
-        Some(cmd) => println!("команда: {cmd:?}"),
-        None => println!("команда: нет"),
+    match commands::parse_with_wake(&text) {
+        Parsed::WakeCommand(cmd) => println!("команда: {cmd:?} (после «Рэм»)"),
+        Parsed::Wake => println!("слово-активатор «Рэм», без команды"),
+        Parsed::Command(cmd) => println!("команда: {cmd:?} (сработает после «Рэм»)"),
+        Parsed::None => println!("команда: нет"),
     }
     Ok(())
 }
@@ -125,10 +130,14 @@ fn usage_error() -> ! {
 fn listen() -> anyhow::Result<()> {
     let recognizer = recognizer::Recognizer::load()?;
     let events = audio::start()?;
-    eprintln!("[voice-cmd] слушаю… (Ctrl+C — выход)");
+    eprintln!("[voice-cmd] слушаю… Скажи «Рэм», затем команду (Ctrl+C — выход)");
 
     const COOLDOWN: Duration = Duration::from_millis(1500);
+    /// Сколько действует активация после слова «Рэм».
+    const WAKE_WINDOW: Duration = Duration::from_secs(5);
     let mut last: Option<Instant> = None;
+    // До какого момента команды принимаются без слова «Рэм» (после «Рэм»).
+    let mut wake_until: Option<Instant> = None;
     let mut early = Early::new();
 
     while let Ok(event) = events.recv() {
@@ -147,7 +156,13 @@ fn listen() -> anyhow::Result<()> {
                         continue;
                     }
                 };
-                if let Some(cmd) = early.push(commands::parse(&text)) {
+                // Какие команды принимаем: с «Рэм» в этой же фразе или пока открыто окно.
+                let (candidate, wake) =
+                    accept(commands::parse_with_wake(&text), awake(wake_until));
+                if wake {
+                    open_wake(&mut wake_until, WAKE_WINDOW);
+                }
+                if let Some(cmd) = early.push(candidate) {
                     eprintln!(
                         "[rec] {:.1} с → «{}» ({} мс, раньше срока)",
                         pcm.len() as f32 / 16000.0,
@@ -155,6 +170,7 @@ fn listen() -> anyhow::Result<()> {
                         t.elapsed().as_millis()
                     );
                     execute(cmd, &mut last);
+                    wake_until = None;
                 }
             }
             audio::Event::Segment(pcm) => {
@@ -176,14 +192,45 @@ fn listen() -> anyhow::Result<()> {
                     text.trim(),
                     t.elapsed().as_millis()
                 );
-                if let Some(cmd) = commands::parse(&text) {
+                let (cmd, wake) = accept(commands::parse_with_wake(&text), awake(wake_until));
+                if wake {
+                    open_wake(&mut wake_until, WAKE_WINDOW);
+                }
+                if let Some(cmd) = cmd {
                     execute(cmd, &mut last);
+                    wake_until = None;
                 }
             }
         }
     }
 
     Err(anyhow!("поток захвата звука завершился"))
+}
+
+/// Что делать с разобранной фразой: какую команду принять и надо ли открыть окно «Рэм».
+/// Без слова «Рэм» команда принимается только при уже открытом окне (`awake`).
+fn accept(parsed: Parsed, awake: bool) -> (Option<Command>, bool) {
+    match parsed {
+        Parsed::Wake => (None, true),
+        Parsed::WakeCommand(cmd) => (Some(cmd), true),
+        Parsed::Command(cmd) if awake => (Some(cmd), false),
+        Parsed::Command(_) | Parsed::None => (None, false),
+    }
+}
+
+/// Открыто ли окно после слова «Рэм».
+fn awake(wake_until: Option<Instant>) -> bool {
+    wake_until.is_some_and(|u| Instant::now() < u)
+}
+
+/// Открывает (или продлевает) окно активации после «Рэм»; в лог пишет только начало.
+fn open_wake(wake_until: &mut Option<Instant>, window: Duration) {
+    let now = Instant::now();
+    let was = wake_until.is_some_and(|u| now < u);
+    *wake_until = Some(now + window);
+    if !was {
+        eprintln!("[wake] «Рэм» — слушаю команду {} с", window.as_secs());
+    }
 }
 
 /// Выполняет команду и при успехе ставит кулдаун (`last`).
@@ -260,5 +307,24 @@ mod tests {
         assert_eq!(e.push(Some(Up)), None);
         e.reset();
         assert_eq!(e.push(Some(Up)), None);
+    }
+
+    #[test]
+    fn wake_gate() {
+        use Command::{TogglePause as Pause, VolumeUp as Up};
+        use Parsed::{Command as Cmd, None as Nothing, Wake, WakeCommand};
+        // Без «Рэм» и без открытого окна команда не принимается.
+        assert_eq!(accept(Cmd(Up), false), (None, false));
+        // Окно уже открыто — команда принимается без «Рэм», окно не продлевается.
+        assert_eq!(accept(Cmd(Up), true), (Some(Up), false));
+        // «Рэм» открывает окно, команды в этой фразе нет.
+        assert_eq!(accept(Wake, false), (None, true));
+        assert_eq!(accept(Wake, true), (None, true));
+        // «Рэм, пауза» — команда сразу же, окно открывается.
+        assert_eq!(accept(WakeCommand(Pause), false), (Some(Pause), true));
+        assert_eq!(accept(WakeCommand(Pause), true), (Some(Pause), true));
+        // Мусор ничего не делает и окно не трогает.
+        assert_eq!(accept(Nothing, false), (None, false));
+        assert_eq!(accept(Nothing, true), (None, false));
     }
 }

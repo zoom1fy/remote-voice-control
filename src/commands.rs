@@ -49,7 +49,25 @@ pub const HOTWORDS: &[&str] = &[
     "медленнее",
     "обнови",
     "заблокируй",
+    "Рэм",
 ];
+
+/// Слово-активатор (wake word): команды принимаются только после него. «Рэм» — от remote.
+/// Варианты — как его может написать распознаватель: «рем» (через «е») и «рым».
+pub const WAKE_WORDS: &[&str] = &["рэм", "рем", "рым"];
+
+/// Результат разбора фразы с учётом слова-активатора.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Parsed {
+    /// Ни активатора, ни команды.
+    None,
+    /// Есть активатор, но команды после него в этой же фразе нет («Рэм»).
+    Wake,
+    /// Активатор и команда сразу после него: «Рэм, пауза».
+    WakeCommand(Command),
+    /// Команда без активатора — сработает, только если окно после «Рэм» уже открыто.
+    Command(Command),
+}
 
 // Словари ключевых слов — всё в одном месте. Слова записаны в нормализованном виде
 // (строчные, «ё» → «е»). Стемы — простое начало/конец слова, без морфологии.
@@ -138,14 +156,38 @@ const TAB_PAIRS: &[(&str, &str, Command)] = &[
     ("предыдущ", "вкладк", Command::TabPrev),
 ];
 
-/// Возвращает команду, если в тексте есть её ключевое слово.
-/// Сначала особые пары («следующая вкладка»), затем «назад»/«отмотай» (они важнее
-/// остальных: «перемотай назад» — это именно назад), в остальном побеждает самое
-/// левое ключевое слово.
+/// Возвращает команду, если в тексте есть её ключевое слово (без учёта активатора).
+/// В самой программе используется только в тестах — рабочий разбор идёт через
+/// `parse_with_wake`.
+#[cfg(test)]
 pub fn parse(text: &str) -> Option<Command> {
     let norm = normalize(text);
     let words: Vec<&str> = norm.split_whitespace().collect();
+    parse_words(&words)
+}
 
+/// Разбирает фразу с учётом слова-активатора «Рэм»: команда после него в той же фразе
+/// (`WakeCommand`) или отдельной фразой (`Command` — сработает, если окно уже открыто).
+/// Команда до активатора не считается: «пауза, Рэм» — это только активация.
+pub fn parse_with_wake(text: &str) -> Parsed {
+    let norm = normalize(text);
+    let words: Vec<&str> = norm.split_whitespace().collect();
+    if let Some(pos) = words.iter().position(|w| WAKE_WORDS.contains(w)) {
+        return match parse_words(&words[pos + 1..]) {
+            Some(cmd) => Parsed::WakeCommand(cmd),
+            None => Parsed::Wake,
+        };
+    }
+    match parse_words(&words) {
+        Some(cmd) => Parsed::Command(cmd),
+        None => Parsed::None,
+    }
+}
+
+/// Команда в уже нормализованных словах. Сначала особые пары («следующая вкладка»),
+/// затем «назад»/«отмотай» (они важнее остальных: «перемотай назад» — это именно
+/// назад), в остальном побеждает самое левое ключевое слово.
+fn parse_words(words: &[&str]) -> Option<Command> {
     for w in words.windows(2) {
         for &(a, b, cmd) in TAB_PAIRS {
             if w[0].starts_with(a) && w[1].starts_with(b) {
@@ -475,8 +517,51 @@ mod tests {
             Command::RefreshPage,
             Command::LockPc,
         ];
-        for (word, cmd) in HOTWORDS.iter().zip(expected) {
+        // Слова-команды из hotwords разбираются в свои команды.
+        let command_words: Vec<&&str> = HOTWORDS
+            .iter()
+            .filter(|w| {
+                let lower = w.to_lowercase();
+                !WAKE_WORDS.contains(&lower.as_str())
+            })
+            .collect();
+        assert_eq!(command_words.len(), expected.len());
+        for (word, cmd) in command_words.into_iter().zip(expected) {
             assert_eq!(parse(word), Some(cmd), "hotword «{word}»");
         }
+        // Слово-активатор тоже в hotwords: оно даёт Wake, а не команду.
+        assert!(HOTWORDS.iter().any(|w| WAKE_WORDS.contains(&w.to_lowercase().as_str())));
+        assert_eq!(parse_with_wake("рэм"), Parsed::Wake);
+    }
+
+    #[test]
+    fn wake_word() {
+        use Command as C;
+        use Parsed::{Command as Cmd, None as Nothing, Wake, WakeCommand};
+        assert_eq!(parse_with_wake("Рэм"), Wake);
+        assert_eq!(parse_with_wake("Рэм."), Wake);
+        assert_eq!(parse_with_wake("рем"), Wake);
+        assert_eq!(parse_with_wake("рым"), Wake);
+        // Так распознаватель иногда пишет «Рэм, пауза» через дефис.
+        assert_eq!(parse_with_wake("Рым-пауза."), WakeCommand(C::TogglePause));
+        assert_eq!(parse_with_wake("Рэм, пауза"), WakeCommand(C::TogglePause));
+        assert_eq!(parse_with_wake("Рэм пауза"), WakeCommand(C::TogglePause));
+        assert_eq!(
+            parse_with_wake("Рэм, перемотай на десять секунд вперёд"),
+            WakeCommand(C::SeekForward)
+        );
+        assert_eq!(parse_with_wake("Рэм, выключи звук"), WakeCommand(C::ToggleMute));
+        assert_eq!(parse_with_wake("Рэм, назад"), WakeCommand(C::SeekBackward));
+        assert_eq!(parse_with_wake("Рэм, следующая вкладка"), WakeCommand(C::TabNext));
+        // Команда без активатора — отдельный вариант.
+        assert_eq!(parse_with_wake("пауза"), Cmd(C::TogglePause));
+        assert_eq!(parse_with_wake("перемотай"), Cmd(C::SeekForward));
+        // Активатор без команды и команда до активатора — только активация.
+        assert_eq!(parse_with_wake("Рэм, привет"), Wake);
+        assert_eq!(parse_with_wake("пауза, Рэм"), Wake);
+        assert_eq!(parse_with_wake("просто текст"), Nothing);
+        // «рэм»/«рем» внутри слова — не активатор.
+        assert_eq!(parse_with_wake("рэмонт"), Nothing);
+        assert_eq!(parse_with_wake("ремонт"), Nothing);
     }
 }
