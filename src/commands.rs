@@ -18,6 +18,20 @@ pub enum Command {
     PreviousTrack,
     /// «во весь экран» — переключить полноэкранный режим (клавиша F).
     ToggleFullscreen,
+    /// «быстрее» — ускорить воспроизведение (Shift+.).
+    SpeedUp,
+    /// «медленнее» — замедлить воспроизведение (Shift+,).
+    SpeedDown,
+    /// «следующая вкладка» — Ctrl+Tab.
+    TabNext,
+    /// «предыдущая вкладка» — Ctrl+Shift+Tab.
+    TabPrev,
+    /// «сверни всё» / «на рабочий стол» — Win+D (свернуть/показать окна).
+    ShowDesktop,
+    /// «обнови» — обновить страницу (F5).
+    RefreshPage,
+    /// «заблокируй» — заблокировать ПК (Win+L).
+    LockPc,
 }
 
 /// Слова-подсказки для распознавателя (wavo::Options::hotwords).
@@ -31,6 +45,10 @@ pub const HOTWORDS: &[&str] = &[
     "предыдущий",
     "заглуши",
     "фулскрин",
+    "быстрее",
+    "медленнее",
+    "обнови",
+    "заблокируй",
 ];
 
 // Словари ключевых слов — всё в одном месте. Слова записаны в нормализованном виде
@@ -86,12 +104,55 @@ const FULL_PREFIX: &[&str] = &["полноэкран"];
 const FULL_WORDS: &[&str] = &["фулскрин", "fullscreen"];
 const FULL_PHRASES: &[(&str, &str)] = &[("весь", "экран"), ("полный", "экран")];
 
+// SpeedUp: (по)быстрее, ускорь/ускорить, faster.
+const SPEED_UP_PREFIX: &[&str] = &["ускорь", "ускорить"];
+const SPEED_UP_ENDING: &[&str] = &["быстрее"];
+const SPEED_UP_WORDS: &[&str] = &["faster"];
+
+// SpeedDown: (по)медленнее, замедли/замедлить, slower.
+const SPEED_DOWN_PREFIX: &[&str] = &["замедли", "замедлить"];
+const SPEED_DOWN_ENDING: &[&str] = &["медленнее"];
+const SPEED_DOWN_WORDS: &[&str] = &["slower"];
+
+// RefreshPage: обнови/обновить, refresh. («обновление» не подходит — стем «обнови».)
+const REFRESH_PREFIX: &[&str] = &["обнови"];
+const REFRESH_WORDS: &[&str] = &["refresh"];
+
+// LockPc: заблокируй/заблокировать, lock. («заблокирован» не подходит.)
+const LOCK_PREFIX: &[&str] = &["заблокируй", "заблокироват"];
+const LOCK_WORDS: &[&str] = &["lock"];
+
+// ShowDesktop: «рабочий стол», «сверни/свернуть/разверни всё», «сверни окна».
+const DESKTOP_PHRASES: &[(&str, &str)] = &[
+    ("рабочий", "стол"),
+    ("сверни", "все"),
+    ("свернуть", "все"),
+    ("разверни", "все"),
+    ("сверни", "окна"),
+];
+
+// Вкладки: «следующая/предыдущая вкладка» в любом падеже (сравнение по стемам).
+// Проверяется раньше одиночных слов: «следующая вкладка» — это вкладка, а не следующий трек.
+const TAB_PAIRS: &[(&str, &str, Command)] = &[
+    ("следующ", "вкладк", Command::TabNext),
+    ("предыдущ", "вкладк", Command::TabPrev),
+];
+
 /// Возвращает команду, если в тексте есть её ключевое слово.
-/// «Назад»/«отмотай» важнее остальных: «перемотай назад» — это именно назад.
-/// В остальных случаях побеждает ключевое слово, встретившееся раньше (левее).
+/// Сначала особые пары («следующая вкладка»), затем «назад»/«отмотай» (они важнее
+/// остальных: «перемотай назад» — это именно назад), в остальном побеждает самое
+/// левое ключевое слово.
 pub fn parse(text: &str) -> Option<Command> {
     let norm = normalize(text);
     let words: Vec<&str> = norm.split_whitespace().collect();
+
+    for w in words.windows(2) {
+        for &(a, b, cmd) in TAB_PAIRS {
+            if w[0].starts_with(a) && w[1].starts_with(b) {
+                return Some(cmd);
+            }
+        }
+    }
 
     if words
         .iter()
@@ -154,6 +215,22 @@ fn match_word(word: &str, next: Option<&str>) -> Option<Command> {
         Some(Command::ToggleMute)
     } else if starts_with(FULL_PREFIX, word) || FULL_WORDS.contains(&word) || pair(FULL_PHRASES) {
         Some(Command::ToggleFullscreen)
+    } else if ends(SPEED_UP_ENDING)
+        || starts_with(SPEED_UP_PREFIX, word)
+        || SPEED_UP_WORDS.contains(&word)
+    {
+        Some(Command::SpeedUp)
+    } else if ends(SPEED_DOWN_ENDING)
+        || starts_with(SPEED_DOWN_PREFIX, word)
+        || SPEED_DOWN_WORDS.contains(&word)
+    {
+        Some(Command::SpeedDown)
+    } else if starts_with(REFRESH_PREFIX, word) || REFRESH_WORDS.contains(&word) {
+        Some(Command::RefreshPage)
+    } else if starts_with(LOCK_PREFIX, word) || LOCK_WORDS.contains(&word) {
+        Some(Command::LockPc)
+    } else if pair(DESKTOP_PHRASES) {
+        Some(Command::ShowDesktop)
     } else {
         None
     }
@@ -171,6 +248,7 @@ mod tests {
         assert_eq!(parse("Тише"), Some(Command::VolumeDown));
         assert_eq!(parse("НАЗАД"), Some(Command::SeekBackward));
         assert_eq!(parse("Следующий"), Some(Command::NextTrack));
+        assert_eq!(parse("Быстрее!"), Some(Command::SpeedUp));
     }
 
     #[test]
@@ -240,6 +318,10 @@ mod tests {
         assert_eq!(parse("mute"), Some(Command::ToggleMute));
         assert_eq!(parse("unmute"), Some(Command::ToggleMute));
         assert_eq!(parse("fullscreen"), Some(Command::ToggleFullscreen));
+        assert_eq!(parse("faster"), Some(Command::SpeedUp));
+        assert_eq!(parse("slower"), Some(Command::SpeedDown));
+        assert_eq!(parse("refresh"), Some(Command::RefreshPage));
+        assert_eq!(parse("lock"), Some(Command::LockPc));
     }
 
     #[test]
@@ -299,6 +381,46 @@ mod tests {
     }
 
     #[test]
+    fn speed_controls() {
+        assert_eq!(parse("быстрее"), Some(Command::SpeedUp));
+        assert_eq!(parse("побыстрее"), Some(Command::SpeedUp));
+        assert_eq!(parse("ускорь"), Some(Command::SpeedUp));
+        assert_eq!(parse("ускорь видео"), Some(Command::SpeedUp));
+        assert_eq!(parse("медленнее"), Some(Command::SpeedDown));
+        assert_eq!(parse("помедленнее"), Some(Command::SpeedDown));
+        assert_eq!(parse("замедли"), Some(Command::SpeedDown));
+        assert_eq!(parse("замедлить видео"), Some(Command::SpeedDown));
+    }
+
+    #[test]
+    fn tabs() {
+        assert_eq!(parse("следующая вкладка"), Some(Command::TabNext));
+        assert_eq!(parse("следующую вкладку"), Some(Command::TabNext));
+        assert_eq!(parse("переключи на следующую вкладку"), Some(Command::TabNext));
+        assert_eq!(parse("предыдущая вкладка"), Some(Command::TabPrev));
+        assert_eq!(parse("предыдущую вкладку"), Some(Command::TabPrev));
+        // Без слова «вкладка» — обычные команды треков.
+        assert_eq!(parse("следующий"), Some(Command::NextTrack));
+        assert_eq!(parse("следующая"), Some(Command::NextTrack));
+        assert_eq!(parse("предыдущий"), Some(Command::PreviousTrack));
+        assert_eq!(parse("вкладка"), None);
+    }
+
+    #[test]
+    fn desktop_lock_refresh() {
+        assert_eq!(parse("сверни всё"), Some(Command::ShowDesktop));
+        assert_eq!(parse("Сверни все окна!"), Some(Command::ShowDesktop));
+        assert_eq!(parse("разверни всё"), Some(Command::ShowDesktop));
+        assert_eq!(parse("на рабочий стол"), Some(Command::ShowDesktop));
+        assert_eq!(parse("рабочий стол"), Some(Command::ShowDesktop));
+        assert_eq!(parse("заблокируй"), Some(Command::LockPc));
+        assert_eq!(parse("заблокируй компьютер"), Some(Command::LockPc));
+        assert_eq!(parse("заблокировать экран"), Some(Command::LockPc));
+        assert_eq!(parse("обнови"), Some(Command::RefreshPage));
+        assert_eq!(parse("обнови страницу"), Some(Command::RefreshPage));
+    }
+
+    #[test]
     fn no_command() {
         assert_eq!(parse("привет как дела"), None);
         assert_eq!(parse("громкость"), None);
@@ -312,6 +434,12 @@ mod tests {
         assert_eq!(parse("экран"), None);
         assert_eq!(parse("включи"), None);
         assert_eq!(parse("звук"), None);
+        assert_eq!(parse("сверни"), None);
+        assert_eq!(parse("рабочий"), None);
+        assert_eq!(parse("обновление"), None);
+        assert_eq!(parse("ускорение"), None);
+        assert_eq!(parse("замедление"), None);
+        assert_eq!(parse("заблокирован"), None);
     }
 
     #[test]
@@ -324,6 +452,7 @@ mod tests {
         assert_eq!(parse("пауза, громкость выше"), Some(Command::TogglePause));
         assert_eq!(parse("следующий, громче"), Some(Command::NextTrack));
         assert_eq!(parse("громче, следующий"), Some(Command::VolumeUp));
+        assert_eq!(parse("быстрее, пауза"), Some(Command::SpeedUp));
         // «Назад» важнее всего остального, где бы ни стояло.
         assert_eq!(parse("пауза, назад"), Some(Command::SeekBackward));
         assert_eq!(parse("назад пауза"), Some(Command::SeekBackward));
@@ -341,6 +470,10 @@ mod tests {
             Command::PreviousTrack,
             Command::ToggleMute,
             Command::ToggleFullscreen,
+            Command::SpeedUp,
+            Command::SpeedDown,
+            Command::RefreshPage,
+            Command::LockPc,
         ];
         for (word, cmd) in HOTWORDS.iter().zip(expected) {
             assert_eq!(parse(word), Some(cmd), "hotword «{word}»");

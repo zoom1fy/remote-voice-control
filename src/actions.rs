@@ -8,9 +8,9 @@ use std::time::Duration;
 use anyhow::Result;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, MapVirtualKeyW, SendInput,
-    INPUT, INPUT_0, INPUT_KEYBOARD, VIRTUAL_KEY, VK_F, VK_LEFT, VK_MEDIA_NEXT_TRACK,
-    VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK, VK_RIGHT, VK_SHIFT, VK_VOLUME_DOWN, VK_VOLUME_MUTE,
-    VK_VOLUME_UP,
+    INPUT, INPUT_0, INPUT_KEYBOARD, VIRTUAL_KEY, VK_CONTROL, VK_D, VK_F, VK_F5, VK_L, VK_LEFT,
+    VK_LWIN, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK, VK_OEM_COMMA,
+    VK_OEM_PERIOD, VK_RIGHT, VK_SHIFT, VK_TAB, VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP,
 };
 
 use crate::commands::Command;
@@ -104,9 +104,35 @@ fn seek(vk: VIRTUAL_KEY) -> Result<()> {
     result
 }
 
+/// Нажатие клавиши `vk` с зажатыми модификаторами: Shift+., Ctrl+Tab, Win+D…
+/// Модификаторы отпускаются в обратном порядке, даже если нажатие не удалось.
+fn chord(mods: &[VIRTUAL_KEY], vk: VIRTUAL_KEY) -> Result<()> {
+    let mut pressed = 0;
+    let mut result = Ok(());
+    for &m in mods {
+        match send(m, false) {
+            Ok(()) => pressed += 1,
+            Err(e) => {
+                result = Err(e);
+                break;
+            }
+        }
+    }
+    if result.is_ok() {
+        sleep(Duration::from_millis(PRESS_HOLD_MS));
+        result = tap(vk);
+        sleep(Duration::from_millis(PRESS_HOLD_MS));
+    }
+    for &m in mods[..pressed].iter().rev() {
+        // Модификатор отпускаем в любом случае, чтобы не оставить его зажатым.
+        let _ = send(m, true);
+    }
+    result
+}
+
 // --- Команды ------------------------------------------------------------------
 
-/// Выполняет команду: шлёт медиа-клавиши / стрелки / F в активное окно.
+/// Выполняет команду: шлёт медиа-клавиши, стрелки, буквы и сочетания в активное окно.
 pub fn perform(cmd: Command) -> Result<()> {
     match cmd {
         Command::TogglePause => tap(VK_MEDIA_PLAY_PAUSE),
@@ -119,5 +145,15 @@ pub fn perform(cmd: Command) -> Result<()> {
         Command::ToggleMute => tap(VK_VOLUME_MUTE),
         // F переключает полный экран в YouTube и VLC (в других плеерах может отличаться).
         Command::ToggleFullscreen => tap(VK_F),
+        // Скорость в YouTube: Shift+. быстрее, Shift+, медленнее (шаг 0.25×).
+        Command::SpeedUp => chord(&[VK_SHIFT], VK_OEM_PERIOD),
+        Command::SpeedDown => chord(&[VK_SHIFT], VK_OEM_COMMA),
+        // Вкладки в браузерах: Ctrl+Tab — следующая, Ctrl+Shift+Tab — предыдущая.
+        Command::TabNext => chord(&[VK_CONTROL], VK_TAB),
+        Command::TabPrev => chord(&[VK_CONTROL, VK_SHIFT], VK_TAB),
+        // Win+D сворачивает все окна, повторное нажатие возвращает их обратно.
+        Command::ShowDesktop => chord(&[VK_LWIN], VK_D),
+        Command::RefreshPage => tap(VK_F5),
+        Command::LockPc => chord(&[VK_LWIN], VK_L),
     }
 }

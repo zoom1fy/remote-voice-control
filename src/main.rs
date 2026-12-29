@@ -40,6 +40,13 @@ fn main() {
                 "prev" => Command::PreviousTrack,
                 "mute" => Command::ToggleMute,
                 "fullscreen" => Command::ToggleFullscreen,
+                "faster" => Command::SpeedUp,
+                "slower" => Command::SpeedDown,
+                "tabnext" => Command::TabNext,
+                "tabprev" => Command::TabPrev,
+                "desktop" => Command::ShowDesktop,
+                "refresh" => Command::RefreshPage,
+                "lock" => Command::LockPc,
                 other => {
                     eprintln!("[voice-cmd] неизвестная команда test: {other}");
                     usage_error();
@@ -61,16 +68,22 @@ fn print_help() {
     println!("voice-cmd — голосовое управление плеером и звуком (Windows)\n");
     println!("  voice-cmd                 слушать микрофон и выполнять команды");
     println!("  voice-cmd test <команда>  проверить действие:");
-    println!("                            pause | up | down | seek | back | next | prev | mute | fullscreen");
+    println!("      pause | up | down | mute | seek | back | next | prev | fullscreen");
+    println!("      faster | slower | tabnext | tabprev | desktop | refresh | lock");
     println!("  voice-cmd wav <файл.wav>  распознать WAV (16 кГц, моно, PCM16) без выполнения");
     println!("  voice-cmd -h | --help     показать эту справку\n");
     println!("Голосовые команды:");
-    println!("  «перемотай» / «назад»     ±10 с (стрелки ←/→ в активное окно)");
-    println!("  «пауза»                   play/pause");
-    println!("  «громче» / «тише»         громкость ±10%");
-    println!("  «выключи звук»            mute (вкл/выкл)");
+    println!("  «перемотай» / «назад»       ±10 с (стрелки ←/→ в активное окно)");
+    println!("  «пауза»                     play/pause");
+    println!("  «громче» / «тише»           громкость ±10%");
+    println!("  «выключи звук»              mute (вкл/выкл)");
     println!("  «следующий» / «предыдущий»  следующий / предыдущий трек или видео");
-    println!("  «во весь экран»           полный экран (клавиша F: YouTube, VLC)");
+    println!("  «быстрее» / «медленнее»     скорость: Shift+. / Shift+, (YouTube)");
+    println!("  «во весь экран»             полный экран (клавиша F: YouTube, VLC)");
+    println!("  «следующая вкладка» / «предыдущая вкладка»  Ctrl+Tab / Ctrl+Shift+Tab");
+    println!("  «сверни всё» / «на рабочий стол»  свернуть/показать окна (Win+D)");
+    println!("  «обнови»                    обновить страницу (F5)");
+    println!("  «заблокируй»                заблокировать ПК (Win+L)");
 }
 
 /// Отладочный режим: распознать WAV-файл (16 кГц, моно, PCM16) и показать текст и
