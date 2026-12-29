@@ -2,6 +2,7 @@ mod actions;
 mod audio;
 mod commands;
 mod recognizer;
+mod sound;
 
 use std::{
     env, process,
@@ -185,7 +186,7 @@ fn listen() -> anyhow::Result<()> {
                 let (candidate, wake) =
                     accept(commands::parse_with_wake(&text), awake(wake_until));
                 if wake {
-                    open_wake(&mut wake_until, WAKE_WINDOW);
+                    wake_signal(&mut wake_until, WAKE_WINDOW);
                 }
                 if let Some(cmd) = early.push(candidate) {
                     eprintln!(
@@ -219,7 +220,7 @@ fn listen() -> anyhow::Result<()> {
                 );
                 let (cmd, wake) = accept(commands::parse_with_wake(&text), awake(wake_until));
                 if wake {
-                    open_wake(&mut wake_until, WAKE_WINDOW);
+                    wake_signal(&mut wake_until, WAKE_WINDOW);
                 }
                 if let Some(cmd) = cmd {
                     execute(cmd, &mut last);
@@ -248,13 +249,20 @@ fn awake(wake_until: Option<Instant>) -> bool {
     wake_until.is_some_and(|u| Instant::now() < u)
 }
 
-/// Открывает (или продлевает) окно активации после «Рэм»; в лог пишет только начало.
-fn open_wake(wake_until: &mut Option<Instant>, window: Duration) {
+/// Открывает (или продлевает) окно активации после «Рэм».
+/// Возвращает true, если окно открылось заново (до этого было закрыто).
+fn open_wake(wake_until: &mut Option<Instant>, window: Duration) -> bool {
     let now = Instant::now();
     let was = wake_until.is_some_and(|u| now < u);
     *wake_until = Some(now + window);
-    if !was {
+    !was
+}
+
+/// «Рэм» услышан: открыть/продлить окно; при новом открытии — строка в лог и мягкий сигнал.
+fn wake_signal(wake_until: &mut Option<Instant>, window: Duration) {
+    if open_wake(wake_until, window) {
         eprintln!("[wake] «Рэм» — слушаю команду {} с", window.as_secs());
+        sound::wake();
     }
 }
 
@@ -264,6 +272,7 @@ fn execute(cmd: Command, last: &mut Option<Instant>) {
         Ok(()) => {
             *last = Some(Instant::now());
             eprintln!("[cmd] {cmd:?} — выполнено");
+            sound::done();
         }
         Err(e) => eprintln!("[cmd] {cmd:?} — ошибка: {e}"),
     }
@@ -360,18 +369,23 @@ mod tests {
         assert!(awake(Some(Instant::now() + Duration::from_secs(1))));
         assert!(!awake(Some(Instant::now() - Duration::from_millis(1))));
 
-        // open_wake ставит окно примерно на now + window.
+        // open_wake ставит окно примерно на now + window и сообщает о новом открытии.
         let mut w = None;
-        open_wake(&mut w, Duration::from_secs(5));
+        assert!(open_wake(&mut w, Duration::from_secs(5)));
         let left = w.unwrap().duration_since(Instant::now());
         assert!(left <= Duration::from_secs(5) && left > Duration::from_secs(4), "left={left:?}");
         assert!(awake(w));
 
-        // Повторный вызов продлевает окно.
+        // Повторный вызов при активном окне продлевает его, но это не новое открытие.
         let first = w.unwrap();
         std::thread::sleep(Duration::from_millis(20));
-        open_wake(&mut w, Duration::from_secs(5));
+        assert!(!open_wake(&mut w, Duration::from_secs(5)));
         assert!(w.unwrap() > first);
+
+        // Истёкшее окно открывается заново.
+        let mut w = Some(Instant::now() - Duration::from_millis(1));
+        assert!(open_wake(&mut w, Duration::from_secs(5)));
+        assert!(awake(w));
     }
 
     fn a(v: &[&str]) -> Vec<String> {
