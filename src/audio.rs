@@ -405,22 +405,8 @@ struct Vad {
     /// Текущий неполный кадр (256 сэмплов).
     frame: [f32; FRAME],
     frame_len: usize,
-    /// Кольцо последних PRE_ROLL_FRAMES кадров до начала речи (Idle).
-    preroll: VecDeque<[f32; FRAME]>,
-    /// Кадры текущего сегмента (Speech).
-    segment: Vec<[f32; FRAME]>,
-    /// Идёт ли сейчас запись сегмента.
-    active: bool,
-    /// Кадров с score >= SPEECH_THRESHOLD в текущем сегменте.
-    voiced: usize,
-    /// Кадров тишины (score < SILENCE_THRESHOLD) подряд в текущем сегменте.
-    quiet: usize,
-    /// Длина сегмента (в кадрах) до конца последнего громкого кадра.
-    last_loud: usize,
-    /// Сколько кадров сегмента уже отдано в `Event::Partial`.
-    partial_at: usize,
-    /// Канал событий для главного потока.
-    tx: Sender<Event>,
+    /// Сегментатор без детектора — его можно тестировать на синтетических score.
+    segmenter: Segmenter,
 }
 
 impl Vad {
@@ -429,14 +415,7 @@ impl Vad {
             detector: Detector::default_boxed(),
             frame: [0.0; FRAME],
             frame_len: 0,
-            preroll: VecDeque::with_capacity(PRE_ROLL_FRAMES + 1),
-            segment: Vec::with_capacity(MAX_SEGMENT_FRAMES),
-            active: false,
-            voiced: 0,
-            quiet: 0,
-            last_loud: 0,
-            partial_at: 0,
-            tx,
+            segmenter: Segmenter::new(tx),
         }
     }
 
@@ -458,7 +437,7 @@ impl Vad {
         true
     }
 
-    /// Обрабатывает один полный кадр: score VAD и шаг конечного автомата.
+    /// Один полный кадр: score от earshot и шаг сегментатора.
     fn on_frame(&mut self) -> bool {
         // Earshot ждёт значения в [-1, 1]; ресемплинг может чуть перескочить шкалу.
         let mut frame = self.frame;
@@ -466,7 +445,47 @@ impl Vad {
             *s = s.clamp(-1.0, 1.0);
         }
         let score = self.detector.predict_f32(&frame);
+        self.segmenter.frame(frame, score)
+    }
+}
 
+/// Конечный автомат сегментации речи по кадрам и score от VAD. Отделён от earshot,
+/// чтобы его можно было тестировать на синтетических score.
+struct Segmenter {
+    /// Кольцо последних PRE_ROLL_FRAMES кадров до начала речи (Idle).
+    preroll: VecDeque<[f32; FRAME]>,
+    /// Кадры текущего сегмента (Speech).
+    segment: Vec<[f32; FRAME]>,
+    /// Идёт ли сейчас запись сегмента.
+    active: bool,
+    /// Кадров с score >= SPEECH_THRESHOLD в текущем сегменте.
+    voiced: usize,
+    /// Кадров тишины (score < SILENCE_THRESHOLD) подряд в текущем сегменте.
+    quiet: usize,
+    /// Длина сегмента (в кадрах) до конца последнего громкого кадра.
+    last_loud: usize,
+    /// Сколько кадров сегмента уже отдано в `Event::Partial`.
+    partial_at: usize,
+    /// Канал событий для главного потока.
+    tx: Sender<Event>,
+}
+
+impl Segmenter {
+    fn new(tx: Sender<Event>) -> Self {
+        Self {
+            preroll: VecDeque::with_capacity(PRE_ROLL_FRAMES + 1),
+            segment: Vec::with_capacity(MAX_SEGMENT_FRAMES),
+            active: false,
+            voiced: 0,
+            quiet: 0,
+            last_loud: 0,
+            partial_at: 0,
+            tx,
+        }
+    }
+
+    /// Обрабатывает очередной кадр с его score. Возвращает false, если канал закрыт.
+    fn frame(&mut self, frame: [f32; FRAME], score: f32) -> bool {
         if !self.active {
             // Idle: копим пре-ролл; уверенно громкий кадр запускает сегмент.
             if score >= START_THRESHOLD {
@@ -482,15 +501,12 @@ impl Vad {
                 self.segment.push(frame);
                 self.last_loud = self.segment.len();
                 // Первый снимок — сразу, не дожидаясь тишины.
-                if !self.send_partial() {
-                    return false;
-                }
-            } else {
-                if self.preroll.len() == PRE_ROLL_FRAMES {
-                    self.preroll.pop_front();
-                }
-                self.preroll.push_back(frame);
+                return self.send_partial();
             }
+            if self.preroll.len() == PRE_ROLL_FRAMES {
+                self.preroll.pop_front();
+            }
+            self.preroll.push_back(frame);
             return true;
         }
 
@@ -525,10 +541,7 @@ impl Vad {
     /// Возвращает false, если канал закрыт.
     fn send_partial(&mut self) -> bool {
         self.partial_at = self.segment.len();
-        let mut pcm = Vec::with_capacity(self.segment.len() * FRAME);
-        for frame in &self.segment {
-            pcm.extend_from_slice(frame);
-        }
+        let pcm = collect_frames(&self.segment);
         self.tx.send(Event::Partial(pcm)).is_ok()
     }
 
@@ -538,11 +551,7 @@ impl Vad {
     fn finish(&mut self, keep: usize) -> bool {
         let keep = keep.min(self.segment.len());
         let pcm = if self.voiced >= MIN_SPEECH_FRAMES {
-            let mut pcm = Vec::with_capacity(keep * FRAME);
-            for frame in &self.segment[..keep] {
-                pcm.extend_from_slice(frame);
-            }
-            Some(pcm)
+            Some(collect_frames(&self.segment[..keep]))
         } else {
             None
         };
@@ -558,6 +567,15 @@ impl Vad {
             None => true,
         }
     }
+}
+
+/// Склеивает кадры в один буфер 16 кГц.
+fn collect_frames(frames: &[[f32; FRAME]]) -> Vec<f32> {
+    let mut pcm = Vec::with_capacity(frames.len() * FRAME);
+    for frame in frames {
+        pcm.extend_from_slice(frame);
+    }
+    pcm
 }
 
 #[cfg(test)]
@@ -622,5 +640,190 @@ mod tests {
             let ratio = rms(&out[2000..]) / rms(&input[2000..]);
             assert!(ratio > min_ratio, "{hz} Гц: ratio={ratio:.3}");
         }
+    }
+
+    #[test]
+    fn resampler_passthrough_16k() {
+        // Если устройство уже 16 кГц, ресемплер не создаётся — сэмплы идут как есть.
+        let mut r = StreamResampler::new(16_000).unwrap();
+        let input: Vec<f32> = (0..1000).map(|i| (i % 50) as f32 / 50.0).collect();
+        let mut out = Vec::new();
+        r.push(&input, &mut out);
+        assert_eq!(out, input);
+    }
+
+    // --- Сегментатор (Segmenter): синтетические кадры и score вместо earshot ---
+
+    /// Кадр, все сэмплы которого равны `tag`: по значению видно, какие кадры попали в событие.
+    fn tag_frame(tag: usize) -> [f32; FRAME] {
+        [tag as f32; FRAME]
+    }
+
+    fn drain(rx: &Receiver<Event>) -> Vec<Event> {
+        rx.try_iter().collect()
+    }
+
+    fn frames_in(ev: &Event) -> usize {
+        match ev {
+            Event::Partial(pcm) | Event::Segment(pcm) => pcm.len() / FRAME,
+            Event::SpeechStarted => 0,
+        }
+    }
+
+    fn segment_of(events: &[Event]) -> Option<&Vec<f32>> {
+        events.iter().find_map(|e| match e {
+            Event::Segment(pcm) => Some(pcm),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn segmenter_starts_with_preroll_and_first_partial() {
+        let (tx, rx) = channel();
+        let mut s = Segmenter::new(tx);
+        // 20 кадров тишины: в пре-ролл попадут только последние PRE_ROLL_FRAMES.
+        for i in 0..20 {
+            assert!(s.frame(tag_frame(i), 0.1));
+        }
+        assert!(drain(&rx).is_empty());
+        assert!(!s.active);
+
+        // Громкий кадр запускает сегмент: SpeechStarted + Partial (пре-ролл + кадр).
+        assert!(s.frame(tag_frame(100), 0.8));
+        let ev = drain(&rx);
+        assert_eq!(ev.len(), 2);
+        assert!(matches!(&ev[0], Event::SpeechStarted));
+        let Event::Partial(pcm) = &ev[1] else {
+            panic!("ожидался Partial");
+        };
+        assert_eq!(pcm.len(), (PRE_ROLL_FRAMES + 1) * FRAME);
+        assert_eq!(pcm[0], 4.0); // пре-ролл начался с кадра 20 - 16 = 4
+        assert_eq!(*pcm.last().unwrap(), 100.0);
+        assert!(s.active);
+    }
+
+    #[test]
+    fn segmenter_partial_every_partial_frames() {
+        let (tx, rx) = channel();
+        let mut s = Segmenter::new(tx);
+        assert!(s.frame(tag_frame(0), 0.8)); // старт: Partial ушёл сразу
+        drain(&rx);
+        for i in 1..PARTIAL_FRAMES {
+            assert!(s.frame(tag_frame(i), 0.8));
+        }
+        assert!(
+            drain(&rx).is_empty(),
+            "до PARTIAL_FRAMES новых снимков быть не должно"
+        );
+        assert!(s.frame(tag_frame(PARTIAL_FRAMES), 0.8));
+        let ev = drain(&rx);
+        assert_eq!(ev.len(), 1);
+        assert_eq!(frames_in(&ev[0]), PARTIAL_FRAMES + 1);
+    }
+
+    #[test]
+    fn segmenter_finishes_on_silence_with_tail() {
+        let (tx, rx) = channel();
+        let mut s = Segmenter::new(tx);
+        // 3 кадра пре-ролла и 12 громких (>= MIN_SPEECH_FRAMES).
+        for i in 0..3 {
+            assert!(s.frame(tag_frame(i), 0.1));
+        }
+        for i in 10..10 + 12 {
+            assert!(s.frame(tag_frame(i), 0.8));
+        }
+        drain(&rx);
+        // SILENCE_FRAMES - 1 тихих кадров: сегмент ещё жив.
+        for i in 0..SILENCE_FRAMES - 1 {
+            assert!(s.frame(tag_frame(100 + i), 0.1));
+        }
+        assert!(s.active);
+        assert!(drain(&rx).iter().all(|e| matches!(e, Event::Partial(_))));
+        // Последний тихий кадр закрывает сегмент.
+        assert!(s.frame(tag_frame(999), 0.1));
+        let ev = drain(&rx);
+        let seg = segment_of(&ev).expect("ожидался Segment");
+        // keep = последний громкий кадр (15-й) + TAIL_FRAMES.
+        assert_eq!(seg.len(), (3 + 12 + TAIL_FRAMES) * FRAME);
+        assert_eq!(seg[0], 0.0); // первый кадр пре-ролла
+        assert_eq!(seg[(3 + 11) * FRAME], 21.0); // последний громкий кадр (тег 21)
+        assert_eq!(*seg.last().unwrap(), 100.0 + (TAIL_FRAMES - 1) as f32); // хвост тишины
+        assert!(!s.active);
+    }
+
+    #[test]
+    fn segmenter_drops_short_speech() {
+        let (tx, rx) = channel();
+        let mut s = Segmenter::new(tx);
+        // Меньше MIN_SPEECH_FRAMES громких кадров — сегмент должен быть выброшен.
+        for i in 0..MIN_SPEECH_FRAMES - 1 {
+            assert!(s.frame(tag_frame(i), 0.8));
+        }
+        for i in 0..SILENCE_FRAMES {
+            assert!(s.frame(tag_frame(100 + i), 0.1));
+        }
+        let ev = drain(&rx);
+        assert!(
+            segment_of(&ev).is_none(),
+            "короткая речь не должна давать Segment"
+        );
+        assert!(!s.active);
+    }
+
+    #[test]
+    fn segmenter_neutral_frames_do_not_count_as_silence() {
+        let (tx, rx) = channel();
+        let mut s = Segmenter::new(tx);
+        for i in 0..12 {
+            assert!(s.frame(tag_frame(i), 0.8));
+        }
+        drain(&rx);
+        // 0.4..0.5 — нейтральные кадры: ни речь, ни тишина, сегмент не закрывается.
+        for i in 0..SILENCE_FRAMES * 2 {
+            assert!(s.frame(tag_frame(200 + i), 0.45));
+        }
+        assert!(s.active);
+        assert!(segment_of(&drain(&rx)).is_none());
+        // А настоящая тишина (< 0.4) закрывает сегмент.
+        for i in 0..SILENCE_FRAMES {
+            assert!(s.frame(tag_frame(300 + i), 0.2));
+        }
+        assert!(!s.active);
+        assert!(segment_of(&drain(&rx)).is_some());
+    }
+
+    #[test]
+    fn segmenter_cuts_long_segment_at_max() {
+        let (tx, rx) = channel();
+        let mut s = Segmenter::new(tx);
+        let mut cuts = 0;
+        for i in 0..MAX_SEGMENT_FRAMES {
+            assert!(s.frame(tag_frame(i), 0.8));
+            if i % 32 == 0 {
+                for ev in drain(&rx) {
+                    if matches!(&ev, Event::Segment(pcm) if pcm.len() == MAX_SEGMENT_FRAMES * FRAME) {
+                        cuts += 1;
+                    }
+                }
+            }
+        }
+        for ev in drain(&rx) {
+            if matches!(&ev, Event::Segment(pcm) if pcm.len() == MAX_SEGMENT_FRAMES * FRAME) {
+                cuts += 1;
+            }
+        }
+        assert_eq!(cuts, 1, "на MAX_SEGMENT_FRAMES сегмент должен отрезаться один раз");
+        assert!(!s.active);
+    }
+
+    #[test]
+    fn segmenter_stops_when_receiver_closed() {
+        let (tx, rx) = channel();
+        drop(rx);
+        let mut s = Segmenter::new(tx);
+        // Тихие кадры не шлют событий — идут, пока канал не понадобился.
+        assert!(s.frame(tag_frame(0), 0.1));
+        // На старте речи отправить SpeechStarted некуда — просим поток завершиться.
+        assert!(!s.frame(tag_frame(1), 0.8));
     }
 }

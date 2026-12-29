@@ -11,57 +11,82 @@ use std::{
 use anyhow::{Context, anyhow};
 use commands::{Command, Parsed};
 
+/// Разобранные аргументы командной строки.
+#[derive(Debug, PartialEq, Eq)]
+enum Cli {
+    /// Без аргументов — слушать микрофон и выполнять команды.
+    Listen,
+    Help,
+    Test(Command),
+    Wav(String),
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
-
-    match args.as_slice() {
-        [] => {
+    match parse_args(&args) {
+        Ok(Cli::Listen) => {
             if let Err(e) = listen() {
                 eprintln!("[voice-cmd] ошибка: {e:#}");
                 process::exit(1);
             }
         }
-        ["-h" | "--help" | "help"] => print_help(),
-        ["wav", path] => {
-            if let Err(e) = transcribe_wav(path) {
+        Ok(Cli::Help) => print_help(),
+        Ok(Cli::Wav(path)) => {
+            if let Err(e) = transcribe_wav(&path) {
                 eprintln!("[voice-cmd] ошибка: {e:#}");
                 process::exit(1);
             }
         }
-        ["test", what] => {
-            let cmd = match *what {
-                "pause" => Command::TogglePause,
-                "up" => Command::VolumeUp,
-                "down" => Command::VolumeDown,
-                "seek" => Command::SeekForward,
-                "back" => Command::SeekBackward,
-                "next" => Command::NextTrack,
-                "prev" => Command::PreviousTrack,
-                "mute" => Command::ToggleMute,
-                "fullscreen" => Command::ToggleFullscreen,
-                "faster" => Command::SpeedUp,
-                "slower" => Command::SpeedDown,
-                "tabnext" => Command::TabNext,
-                "tabprev" => Command::TabPrev,
-                "desktop" => Command::ShowDesktop,
-                "refresh" => Command::RefreshPage,
-                "lock" => Command::LockPc,
-                other => {
-                    eprintln!("[voice-cmd] неизвестная команда test: {other}");
-                    usage_error();
-                }
-            };
-            match actions::perform(cmd) {
-                Ok(()) => println!("ok"),
-                Err(e) => {
-                    eprintln!("[cmd] {cmd:?} — ошибка: {e}");
-                    process::exit(1);
-                }
+        Ok(Cli::Test(cmd)) => match actions::perform(cmd) {
+            Ok(()) => println!("ok"),
+            Err(e) => {
+                eprintln!("[cmd] {cmd:?} — ошибка: {e}");
+                process::exit(1);
             }
+        },
+        Err(msg) => {
+            eprintln!("[voice-cmd] {msg}");
+            usage_error();
         }
-        _ => usage_error(),
     }
+}
+
+/// Разбирает аргументы (без имени программы). Err — текст ошибки для лога.
+fn parse_args(args: &[String]) -> Result<Cli, String> {
+    let a: Vec<&str> = args.iter().map(String::as_str).collect();
+    match a.as_slice() {
+        [] => Ok(Cli::Listen),
+        ["-h" | "--help" | "help"] => Ok(Cli::Help),
+        ["wav", path] => Ok(Cli::Wav((*path).to_string())),
+        ["test", what] => test_command(what)
+            .map(Cli::Test)
+            .ok_or_else(|| format!("неизвестная команда test: {what}")),
+        ["test", ..] => Err("не указана команда для test".into()),
+        _ => Err(format!("неизвестные аргументы: {}", a.join(" "))),
+    }
+}
+
+/// Команда для `voice-cmd test <команда>`.
+fn test_command(what: &str) -> Option<Command> {
+    Some(match what {
+        "pause" => Command::TogglePause,
+        "up" => Command::VolumeUp,
+        "down" => Command::VolumeDown,
+        "seek" => Command::SeekForward,
+        "back" => Command::SeekBackward,
+        "next" => Command::NextTrack,
+        "prev" => Command::PreviousTrack,
+        "mute" => Command::ToggleMute,
+        "fullscreen" => Command::ToggleFullscreen,
+        "faster" => Command::SpeedUp,
+        "slower" => Command::SpeedDown,
+        "tabnext" => Command::TabNext,
+        "tabprev" => Command::TabPrev,
+        "desktop" => Command::ShowDesktop,
+        "refresh" => Command::RefreshPage,
+        "lock" => Command::LockPc,
+        _ => return None,
+    })
 }
 
 fn print_help() {
@@ -326,5 +351,74 @@ mod tests {
         // Мусор ничего не делает и окно не трогает.
         assert_eq!(accept(Nothing, false), (None, false));
         assert_eq!(accept(Nothing, true), (None, false));
+    }
+
+    #[test]
+    fn wake_window_helpers() {
+        // Пустое и прошедшее окно — не активны, будущее — активно.
+        assert!(!awake(None));
+        assert!(awake(Some(Instant::now() + Duration::from_secs(1))));
+        assert!(!awake(Some(Instant::now() - Duration::from_millis(1))));
+
+        // open_wake ставит окно примерно на now + window.
+        let mut w = None;
+        open_wake(&mut w, Duration::from_secs(5));
+        let left = w.unwrap().duration_since(Instant::now());
+        assert!(left <= Duration::from_secs(5) && left > Duration::from_secs(4), "left={left:?}");
+        assert!(awake(w));
+
+        // Повторный вызов продлевает окно.
+        let first = w.unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        open_wake(&mut w, Duration::from_secs(5));
+        assert!(w.unwrap() > first);
+    }
+
+    fn a(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn cli_parsing() {
+        assert_eq!(parse_args(&a(&[])), Ok(Cli::Listen));
+        assert_eq!(parse_args(&a(&["-h"])), Ok(Cli::Help));
+        assert_eq!(parse_args(&a(&["--help"])), Ok(Cli::Help));
+        assert_eq!(parse_args(&a(&["help"])), Ok(Cli::Help));
+        assert_eq!(
+            parse_args(&a(&["wav", "file.wav"])),
+            Ok(Cli::Wav("file.wav".into()))
+        );
+
+        // Все имена для `test <команда>` из справки.
+        let all = [
+            ("pause", Command::TogglePause),
+            ("up", Command::VolumeUp),
+            ("down", Command::VolumeDown),
+            ("seek", Command::SeekForward),
+            ("back", Command::SeekBackward),
+            ("next", Command::NextTrack),
+            ("prev", Command::PreviousTrack),
+            ("mute", Command::ToggleMute),
+            ("fullscreen", Command::ToggleFullscreen),
+            ("faster", Command::SpeedUp),
+            ("slower", Command::SpeedDown),
+            ("tabnext", Command::TabNext),
+            ("tabprev", Command::TabPrev),
+            ("desktop", Command::ShowDesktop),
+            ("refresh", Command::RefreshPage),
+            ("lock", Command::LockPc),
+        ];
+        for (name, cmd) in all {
+            assert_eq!(parse_args(&a(&["test", name])), Ok(Cli::Test(cmd)), "test {name}");
+        }
+
+        // Ошибки разбора: без паники, с понятным текстом.
+        assert!(parse_args(&a(&["test"])).is_err());
+        assert!(parse_args(&a(&["test", "nope"])).is_err());
+        assert!(parse_args(&a(&["test", "up", "extra"])).is_err());
+        assert!(parse_args(&a(&["wav"])).is_err());
+        assert!(parse_args(&a(&["wav", "a", "b"])).is_err());
+        assert!(parse_args(&a(&["unknown"])).is_err());
+        assert!(parse_args(&a(&["test", "nope"])).unwrap_err().contains("nope"));
     }
 }
