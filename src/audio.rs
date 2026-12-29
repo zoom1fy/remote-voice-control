@@ -28,8 +28,9 @@ const SPEECH_THRESHOLD: f32 = 0.5;
 const SILENCE_THRESHOLD: f32 = 0.4;
 /// Пре-ролл: сколько держать кадров до начала речи, мс.
 const PRE_ROLL_MS: usize = 256;
-/// Столько тишины подряд завершает сегмент, мс.
-const SILENCE_MS: usize = 600;
+/// Столько тишины подряд завершает сегмент, мс. Меньше — команда срабатывает быстрее;
+/// 400 мс хватает, чтобы не рвать команды на паузах внутри фразы.
+const SILENCE_MS: usize = 400;
 /// Максимальная длина сегмента, мс: дальше отрезаем и отправляем.
 const MAX_SEGMENT_MS: usize = 8_000;
 /// Минимум речи (кадров со score >= SPEECH_THRESHOLD) в сегменте, мс.
@@ -49,7 +50,7 @@ const fn frames(ms: usize) -> usize {
 }
 
 const PRE_ROLL_FRAMES: usize = frames(PRE_ROLL_MS); // 16 кадров
-const SILENCE_FRAMES: usize = frames(SILENCE_MS); // 38 кадров
+const SILENCE_FRAMES: usize = frames(SILENCE_MS); // 25 кадров
 const MAX_SEGMENT_FRAMES: usize = frames(MAX_SEGMENT_MS); // 500 кадров
 const MIN_SPEECH_FRAMES: usize = frames(MIN_SPEECH_MS); // 13 кадров
 const TAIL_FRAMES: usize = frames(TAIL_MS); // 13 кадров
