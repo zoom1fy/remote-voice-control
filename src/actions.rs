@@ -29,11 +29,11 @@ const SEEK_PRESSES: usize = 2;
 /// Для VLC: Shift+Right / Shift+Left — шаг 10 с; поставить `true` и `SEEK_PRESSES = 1`.
 const SEEK_WITH_SHIFT: bool = false;
 
-/// Пауза между нажатием и отпусканием клавиши, мс.
-const PRESS_HOLD_MS: u64 = 15;
+/// Пауза между нажатием и отпусканием клавиши, мс (короче — команда выполняется быстрее).
+const PRESS_HOLD_MS: u64 = 8;
 
 /// Пауза между повторами нажатий, мс.
-const REPEAT_PAUSE_MS: u64 = 20;
+const REPEAT_PAUSE_MS: u64 = 12;
 
 // --- Ввод ---------------------------------------------------------------------
 
