@@ -24,21 +24,25 @@ const FRAME: usize = 256;
 const START_THRESHOLD: f32 = 0.65;
 /// Score кадра >= порога в активном сегменте — речь (счётчик voiced, сброс тишины).
 const SPEECH_THRESHOLD: f32 = 0.5;
-/// Score кадра < порога — тишина; между порогами кадр нейтральный.
+/// Score кадра < порога — тишина; между порогами кадр нейтральный (не речь и не тишина):
+/// так слабая/тихая речь не обрывается раньше времени.
 const SILENCE_THRESHOLD: f32 = 0.4;
 /// Пре-ролл: сколько держать кадров до начала речи, мс.
 const PRE_ROLL_MS: usize = 256;
-/// Столько тишины подряд завершает сегмент, мс. Меньше — команда срабатывает быстрее;
-/// 400 мс хватает, чтобы не рвать команды на паузах внутри фразы.
-const SILENCE_MS: usize = 400;
+/// Столько тишины подряд завершает сегмент, мс. Основной путь команд — ранний
+/// (Partial), это запасной срок для фраз, не сработавших по ходу речи.
+const SILENCE_MS: usize = 300;
+/// Как часто во время речи отдавать снимок сегмента для раннего распознавания, мс.
+const PARTIAL_MS: usize = 120;
 /// Максимальная длина сегмента, мс: дальше отрезаем и отправляем.
 const MAX_SEGMENT_MS: usize = 8_000;
 /// Минимум речи (кадров со score >= SPEECH_THRESHOLD) в сегменте, мс.
-const MIN_SPEECH_MS: usize = 200;
+const MIN_SPEECH_MS: usize = 150;
 /// Сколько оставить после последнего громкого кадра при обрезке хвоста, мс.
 const TAIL_MS: usize = 200;
-/// Желаемый размер входного чанка FFT-ресемплера, сэмплов.
-const RESAMPLE_CHUNK: usize = 1024;
+/// Желаемый размер входного чанка FFT-ресемплера, сэмплов: 240 при 48 кГц — это 5 мс
+/// буферизации (было 1024 = 21 мс); качество и тесты при этом сохраняются.
+const RESAMPLE_CHUNK: usize = 240;
 /// Частота среза ФВЧ, Гц (два звена, 4-й порядок): давит 50 Гц и нижние гармоники гула.
 const HIGHPASS_HZ: f64 = 180.0;
 /// Добротность режекторов на гармониках гула: при 250 Гц полоса ~17 Гц.
@@ -50,16 +54,20 @@ const fn frames(ms: usize) -> usize {
 }
 
 const PRE_ROLL_FRAMES: usize = frames(PRE_ROLL_MS); // 16 кадров
-const SILENCE_FRAMES: usize = frames(SILENCE_MS); // 25 кадров
+const SILENCE_FRAMES: usize = frames(SILENCE_MS); // 19 кадров
+const PARTIAL_FRAMES: usize = frames(PARTIAL_MS); // 8 кадров (128 мс)
 const MAX_SEGMENT_FRAMES: usize = frames(MAX_SEGMENT_MS); // 500 кадров
-const MIN_SPEECH_FRAMES: usize = frames(MIN_SPEECH_MS); // 13 кадров
+const MIN_SPEECH_FRAMES: usize = frames(MIN_SPEECH_MS); // 10 кадров
 const TAIL_FRAMES: usize = frames(TAIL_MS); // 13 кадров
 
 /// События аудиопайплайна для главного потока.
 #[derive(Debug)]
 pub enum Event {
-    /// Началась речь (сегмент ещё копится) — можно прогреть GPU, пока человек говорит.
+    /// Началась речь (сегмент ещё копится).
     SpeechStarted,
+    /// Снимок ещё не законченного сегмента (каждые ~128 мс речи): главный поток
+    /// распознаёт его, не дожидаясь тишины.
+    Partial(Vec<f32>),
     /// Готовый сегмент речи: 16 кГц, моно, f32 в [-1, 1].
     Segment(Vec<f32>),
 }
@@ -357,6 +365,8 @@ struct Vad {
     quiet: usize,
     /// Длина сегмента (в кадрах) до конца последнего громкого кадра.
     last_loud: usize,
+    /// Сколько кадров сегмента уже отдано в `Event::Partial`.
+    partial_at: usize,
     /// Канал событий для главного потока.
     tx: Sender<Event>,
 }
@@ -373,6 +383,7 @@ impl Vad {
             voiced: 0,
             quiet: 0,
             last_loud: 0,
+            partial_at: 0,
             tx,
         }
     }
@@ -407,7 +418,7 @@ impl Vad {
         if !self.active {
             // Idle: копим пре-ролл; уверенно громкий кадр запускает сегмент.
             if score >= START_THRESHOLD {
-                // Сообщаем сразу: главный поток успеет прогреть GPU, пока человек говорит.
+                // Сообщаем сразу: главный поток начнёт распознавать сегмент, пока человек говорит.
                 if self.tx.send(Event::SpeechStarted).is_err() {
                     return false;
                 }
@@ -418,6 +429,10 @@ impl Vad {
                 self.segment.extend(self.preroll.drain(..));
                 self.segment.push(frame);
                 self.last_loud = self.segment.len();
+                // Первый снимок — сразу, не дожидаясь тишины.
+                if !self.send_partial() {
+                    return false;
+                }
             } else {
                 if self.preroll.len() == PRE_ROLL_FRAMES {
                     self.preroll.pop_front();
@@ -447,7 +462,22 @@ impl Vad {
             // Достигли 8 с — отрезаем и отправляем как есть.
             return self.finish(self.segment.len());
         }
+        // Пока человек говорит, раз в ~128 мс отдаём снимок сегмента для раннего распознавания.
+        if self.segment.len() - self.partial_at >= PARTIAL_FRAMES {
+            return self.send_partial();
+        }
         true
+    }
+
+    /// Отправляет главному потоку снимок текущего сегмента (`Event::Partial`).
+    /// Возвращает false, если канал закрыт.
+    fn send_partial(&mut self) -> bool {
+        self.partial_at = self.segment.len();
+        let mut pcm = Vec::with_capacity(self.segment.len() * FRAME);
+        for frame in &self.segment {
+            pcm.extend_from_slice(frame);
+        }
+        self.tx.send(Event::Partial(pcm)).is_ok()
     }
 
     /// Завершает сегмент: отправляет первые `keep` кадров в канал, если реальной
@@ -468,6 +498,7 @@ impl Vad {
         self.voiced = 0;
         self.quiet = 0;
         self.last_loud = 0;
+        self.partial_at = 0;
         self.segment.clear();
         // Пре-ролл пуст: он был забран в сегмент при старте; Idle наберёт новый.
         match pcm {

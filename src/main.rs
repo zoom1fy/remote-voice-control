@@ -129,21 +129,39 @@ fn listen() -> anyhow::Result<()> {
 
     const COOLDOWN: Duration = Duration::from_millis(1500);
     let mut last: Option<Instant> = None;
+    let mut early = Early::new();
 
     while let Ok(event) = events.recv() {
+        let cooling = last.is_some_and(|t| t.elapsed() < COOLDOWN);
         match event {
-            // Началась речь — греем GPU, пока человек говорит (иначе после простоя
-            // распознавание идёт на 210 МГц ~170 мс вместо ~40 мс).
-            audio::Event::SpeechStarted => {
-                if !last.is_some_and(|t| t.elapsed() < COOLDOWN) {
-                    recognizer.warm_up();
+            audio::Event::SpeechStarted => early.reset(),
+            audio::Event::Partial(pcm) => {
+                if cooling {
+                    continue;
+                }
+                let t = Instant::now();
+                let text = match recognizer.transcribe(&pcm) {
+                    Ok(text) => text,
+                    Err(e) => {
+                        eprintln!("[part] ошибка распознавания: {e}");
+                        continue;
+                    }
+                };
+                if let Some(cmd) = early.push(commands::parse(&text)) {
+                    eprintln!(
+                        "[rec] {:.1} с → «{}» ({} мс, раньше срока)",
+                        pcm.len() as f32 / 16000.0,
+                        text.trim(),
+                        t.elapsed().as_millis()
+                    );
+                    execute(cmd, &mut last);
                 }
             }
             audio::Event::Segment(pcm) => {
-                if last.is_some_and(|t| t.elapsed() < COOLDOWN) {
+                early.reset();
+                if cooling {
                     continue;
                 }
-
                 let t = Instant::now();
                 let text = match recognizer.transcribe(&pcm) {
                     Ok(text) => text,
@@ -158,19 +176,89 @@ fn listen() -> anyhow::Result<()> {
                     text.trim(),
                     t.elapsed().as_millis()
                 );
-
                 if let Some(cmd) = commands::parse(&text) {
-                    match actions::perform(cmd) {
-                        Ok(()) => {
-                            last = Some(Instant::now());
-                            eprintln!("[cmd] {cmd:?} — выполнено");
-                        }
-                        Err(e) => eprintln!("[cmd] {cmd:?} — ошибка: {e}"),
-                    }
+                    execute(cmd, &mut last);
                 }
             }
         }
     }
 
     Err(anyhow!("поток захвата звука завершился"))
+}
+
+/// Выполняет команду и при успехе ставит кулдаун (`last`).
+fn execute(cmd: Command, last: &mut Option<Instant>) {
+    match actions::perform(cmd) {
+        Ok(()) => {
+            *last = Some(Instant::now());
+            eprintln!("[cmd] {cmd:?} — выполнено");
+        }
+        Err(e) => eprintln!("[cmd] {cmd:?} — ошибка: {e}"),
+    }
+}
+
+/// Подтверждение ранней команды по частичным снимкам речи: команда срабатывает, если
+/// та же команда уже попадалась в одном из двух предыдущих снимков (2 из 3 подряд).
+/// Так одиночное случайное срабатывание на обрывке слова не выполняет действие.
+struct Early {
+    recent: [Option<Command>; 2],
+}
+
+impl Early {
+    fn new() -> Self {
+        Self { recent: [None; 2] }
+    }
+
+    /// Забыть историю (начался новый сегмент речи или пришёл итоговый).
+    fn reset(&mut self) {
+        self.recent = [None; 2];
+    }
+
+    /// Добавляет результат очередного снимка; возвращает команду, если её пора выполнять.
+    fn push(&mut self, parsed: Option<Command>) -> Option<Command> {
+        if let Some(cmd) = parsed
+            && self.recent.contains(&Some(cmd))
+        {
+            self.recent = [None; 2];
+            return Some(cmd);
+        }
+        self.recent = [self.recent[1], parsed];
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn early_needs_two_of_three() {
+        use Command::{VolumeDown as Down, VolumeUp as Up};
+
+        // Два подряд одинаковых снимка — срабатывает на втором, потом история чиста.
+        let mut e = Early::new();
+        assert_eq!(e.push(Some(Up)), None);
+        assert_eq!(e.push(Some(Up)), Some(Up));
+        assert_eq!(e.push(Some(Up)), None);
+
+        // Команда, мусор, снова она же — 2 из 3, выполняем.
+        let mut e = Early::new();
+        assert_eq!(e.push(Some(Up)), None);
+        assert_eq!(e.push(None), None);
+        assert_eq!(e.push(Some(Up)), Some(Up));
+
+        // Разные команды и мусор — ничего не выполняем.
+        let mut e = Early::new();
+        assert_eq!(e.push(Some(Up)), None);
+        assert_eq!(e.push(Some(Down)), None);
+        assert_eq!(e.push(None), None);
+        assert_eq!(e.push(Some(Up)), None);
+        assert_eq!(e.push(Some(Down)), None);
+
+        // Сброс забывает историю.
+        let mut e = Early::new();
+        assert_eq!(e.push(Some(Up)), None);
+        e.reset();
+        assert_eq!(e.push(Some(Up)), None);
+    }
 }

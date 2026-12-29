@@ -59,18 +59,6 @@ impl Recognizer {
         Ok(Self { model, options })
     }
 
-    /// Греет GPU, пока человек говорит. После простоя видеокарта в энергосбережении
-    /// (на RTX 3070 — P8, 210 МГц), и короткий вызов её не будит: держим GPU занятой
-    /// ~0.4 с подряд тишиной, тогда она выходит в рабочий режим (P0, 1755 МГц) и само
-    /// распознавание идёт ~20–50 мс вместо ~170 мс. Результаты не нужны.
-    pub fn warm_up(&self) {
-        let silence = [0.0f32; 16_000]; // 1 с
-        let start = std::time::Instant::now();
-        while start.elapsed() < std::time::Duration::from_millis(400) {
-            let _ = self.model.transcribe_with(&silence, &self.options);
-        }
-    }
-
     /// Распознаёт сегмент (16 кГц, моно, f32 в [-1, 1]) и возвращает текст.
     pub fn transcribe(&self, pcm: &[f32]) -> anyhow::Result<String> {
         if pcm.is_empty() {
