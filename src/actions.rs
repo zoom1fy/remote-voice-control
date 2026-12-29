@@ -6,6 +6,11 @@ use std::thread::sleep;
 use std::time::Duration;
 
 use anyhow::Result;
+use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+use windows::Win32::Media::Audio::{IMMDeviceEnumerator, MMDeviceEnumerator, eMultimedia, eRender};
+use windows::Win32::System::Com::{
+    CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, MapVirtualKeyW, SendInput,
     INPUT, INPUT_0, INPUT_KEYBOARD, VIRTUAL_KEY, VK_CONTROL, VK_D, VK_F, VK_F5, VK_L, VK_LEFT,
@@ -17,8 +22,11 @@ use crate::commands::Command;
 
 // --- Настройки ----------------------------------------------------------------
 
-/// Сколько раз нажать громкость за одну команду.
-/// Стандартный шаг Windows — 2 %, поэтому 5 нажатий ≈ +10 % (или −10 %).
+/// Шаг громкости за одну команду (в долях от максимума): ±10 %.
+const VOLUME_STEP: f32 = 0.10;
+
+/// Запасной вариант громкости — медиа-клавишами, если Core Audio недоступен:
+/// стандартный шаг Windows 2 %, поэтому 5 нажатий ≈ 10 %.
 const VOLUME_PRESSES: usize = 5;
 
 /// Сколько раз нажать стрелку (вправо или влево) для перемотки.
@@ -130,14 +138,39 @@ fn chord(mods: &[VIRTUAL_KEY], vk: VIRTUAL_KEY) -> Result<()> {
     result
 }
 
+// --- Громкость ----------------------------------------------------------------
+
+/// Меняет громкость устройства вывода по умолчанию на `delta` (0.10 = +10 %) через
+/// Core Audio: один вызов SetMasterVolumeLevelScalar (~1 мс) вместо пяти нажатий
+/// медиа-клавиш (~100 мс). Err — если COM или устройство недоступны.
+fn volume_step(delta: f32) -> Result<()> {
+    // Инициализируем COM на текущем потоке (повторный вызов безвреден).
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let enumerator: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+        let device = enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia)?;
+        let volume: IAudioEndpointVolume = device.Activate(CLSCTX_ALL, None)?;
+        let current = volume.GetMasterVolumeLevelScalar()?;
+        let next = (current + delta).clamp(0.0, 1.0);
+        volume.SetMasterVolumeLevelScalar(next, std::ptr::null())?;
+    }
+    Ok(())
+}
+
 // --- Команды ------------------------------------------------------------------
 
 /// Выполняет команду: шлёт медиа-клавиши, стрелки, буквы и сочетания в активное окно.
 pub fn perform(cmd: Command) -> Result<()> {
     match cmd {
         Command::TogglePause => tap(VK_MEDIA_PLAY_PAUSE),
-        Command::VolumeUp => tap_n(VK_VOLUME_UP, VOLUME_PRESSES),
-        Command::VolumeDown => tap_n(VK_VOLUME_DOWN, VOLUME_PRESSES),
+        // Громкость — сразу через Core Audio; если он недоступен, запасной путь медиа-клавишами.
+        Command::VolumeUp => {
+            volume_step(VOLUME_STEP).or_else(|_| tap_n(VK_VOLUME_UP, VOLUME_PRESSES))
+        }
+        Command::VolumeDown => {
+            volume_step(-VOLUME_STEP).or_else(|_| tap_n(VK_VOLUME_DOWN, VOLUME_PRESSES))
+        }
         Command::SeekForward => seek(VK_RIGHT),
         Command::SeekBackward => seek(VK_LEFT),
         Command::NextTrack => tap(VK_MEDIA_NEXT_TRACK),

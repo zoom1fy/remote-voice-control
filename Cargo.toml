@@ -10,7 +10,15 @@ earshot = "1.2"
 hound = "3.5"
 rubato = "5.1"
 wavo = { version = "0.11.1", default-features = false, features = ["hub"] }
-windows = { version = "0.62", features = ["Win32_UI_Input_KeyboardAndMouse", "Win32_Foundation"] }
+windows = { version = "0.62", features = [
+  "Win32_Foundation",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_Media_Audio",
+  "Win32_Media_Audio_Endpoints",
+  "Win32_System_Com",
+  "Win32_System_Com_StructuredStorage",
+  "Win32_System_Variant",
+] }
 
 [profile.dev.package."*"]
 opt-level = 3
