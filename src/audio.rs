@@ -1,0 +1,529 @@
+//! Микрофон → 16 кГц моно → VAD (earshot) → готовые речевые сегменты.
+//!
+//! `start()` поднимает один фоновый поток: в нём открывается поток cpal (он живёт
+//! на том же потоке, что и цикл обработки), ресемплинг в 16 кГц, VAD и сегментатор.
+//! Аудио-колбэк cpal только конвертирует сэмплы в моно f32 и шлёт их в канал.
+
+use std::collections::VecDeque;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::thread;
+
+use anyhow::{Context, Result, anyhow, bail};
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::{FromSample, SampleFormat, SizedSample, StreamConfig};
+use earshot::Detector;
+use rubato::audioadapter_buffers::direct::InterleavedSlice;
+use rubato::{Fft, FixedSync, Resampler};
+
+/// Целевая частота сегментов, Гц.
+const TARGET_RATE: u32 = 16_000;
+/// Кадр VAD: 256 сэмплов = 16 мс при 16 кГц.
+const FRAME: usize = 256;
+/// Score кадра >= порога в Idle — начало сегмента. Порог выше, чем у продолжения:
+/// после ФВЧ гул/шум даёт максимум ~0.57, а речь — 0.7–0.95.
+const START_THRESHOLD: f32 = 0.65;
+/// Score кадра >= порога в активном сегменте — речь (счётчик voiced, сброс тишины).
+const SPEECH_THRESHOLD: f32 = 0.5;
+/// Score кадра < порога — тишина; между порогами кадр нейтральный.
+const SILENCE_THRESHOLD: f32 = 0.4;
+/// Пре-ролл: сколько держать кадров до начала речи, мс.
+const PRE_ROLL_MS: usize = 256;
+/// Столько тишины подряд завершает сегмент, мс.
+const SILENCE_MS: usize = 600;
+/// Максимальная длина сегмента, мс: дальше отрезаем и отправляем.
+const MAX_SEGMENT_MS: usize = 8_000;
+/// Минимум речи (кадров со score >= SPEECH_THRESHOLD) в сегменте, мс.
+const MIN_SPEECH_MS: usize = 200;
+/// Сколько оставить после последнего громкого кадра при обрезке хвоста, мс.
+const TAIL_MS: usize = 200;
+/// Желаемый размер входного чанка FFT-ресемплера, сэмплов.
+const RESAMPLE_CHUNK: usize = 1024;
+/// Частота среза ФВЧ, Гц (два звена, 4-й порядок): давит 50 Гц и нижние гармоники гула.
+const HIGHPASS_HZ: f64 = 180.0;
+/// Добротность режекторов на гармониках гула: при 250 Гц полоса ~17 Гц.
+const NOTCH_Q: f64 = 15.0;
+
+/// Кадров VAD в `ms` миллисекундах (с округлением вверх).
+const fn frames(ms: usize) -> usize {
+    (ms * TARGET_RATE as usize / 1000).div_ceil(FRAME)
+}
+
+const PRE_ROLL_FRAMES: usize = frames(PRE_ROLL_MS); // 16 кадров
+const SILENCE_FRAMES: usize = frames(SILENCE_MS); // 38 кадров
+const MAX_SEGMENT_FRAMES: usize = frames(MAX_SEGMENT_MS); // 500 кадров
+const MIN_SPEECH_FRAMES: usize = frames(MIN_SPEECH_MS); // 13 кадров
+const TAIL_FRAMES: usize = frames(TAIL_MS); // 13 кадров
+
+/// Запускает прослушивание микрофона в фоновом потоке.
+/// Возвращает канал с готовыми сегментами речи: 16 кГц, моно, f32 в [-1, 1].
+pub fn start() -> Result<Receiver<Vec<f32>>> {
+    let (seg_tx, seg_rx) = channel::<Vec<f32>>();
+    // Через ready поток сообщает, удалось ли открыть микрофон: ошибка должна
+    // вернуться из start(), а не потеряться в фоне.
+    let (ready_tx, ready_rx) = channel::<Result<()>>();
+
+    thread::Builder::new()
+        .name("voice-cmd-audio".to_owned())
+        .spawn(move || run(seg_tx, ready_tx))
+        .context("не удалось создать аудиопоток")?;
+
+    match ready_rx.recv() {
+        Ok(Ok(())) => Ok(seg_rx),
+        Ok(Err(e)) => Err(e),
+        Err(_) => bail!("аудиопоток завершился, не сообщив о готовности"),
+    }
+}
+
+/// Всё в одном фоновом потоке: открытие микрофона, ресемплинг, VAD, сегментация.
+fn run(seg_tx: Sender<Vec<f32>>, ready_tx: Sender<Result<()>>) {
+    // Сырые моно-сэмплы с частотой устройства: аудио-колбэк → этот поток.
+    let (raw_tx, raw_rx) = channel::<Vec<f32>>();
+
+    let opened = open_microphone(raw_tx).and_then(|(stream, rate)| {
+        let resampler = StreamResampler::new(rate)?;
+        Ok((stream, resampler))
+    });
+    let (stream, mut resampler) = match opened {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = ready_tx.send(Err(e));
+            return;
+        }
+    };
+    let mut vad = Vad::new(seg_tx);
+    let mut filter = PreFilter::new();
+    let _ = ready_tx.send(Ok(()));
+
+    // Поток cpal живёт, пока крутится цикл; выходим, когда получатель сегментов
+    // закрыт (программа завершается) — тогда stream дропнется и захват остановится.
+    let mut pcm = Vec::new();
+    while let Ok(mono) = raw_rx.recv() {
+        pcm.clear();
+        resampler.push(&mono, &mut pcm);
+        // Чистим звук до VAD: гул 50 Гц и его гармоники заставляли earshot видеть «речь»
+        // в тишине. Распознавателю тоже уходит очищенный звук (сегменты собираются из pcm).
+        filter.process(&mut pcm);
+        if !vad.push_16k(&pcm) {
+            break;
+        }
+    }
+    drop(stream);
+}
+
+/// Чистка звука до VAD и распознавания: ФВЧ 180 Гц (два звена, 4-й порядок) и режекторы
+/// на гармониках сетевого гула 50 Гц — 150, 250, 350, 450 Гц. Без неё гул с микрофона
+/// поднимал score earshot до 0.6–0.8 в тишине: VAD резал «сегменты» из гула, а gigaam
+/// галлюцинировал на них слова команд.
+struct PreFilter {
+    stages: [Biquad; 6],
+}
+
+impl PreFilter {
+    fn new() -> Self {
+        Self {
+            stages: [
+                Biquad::highpass(HIGHPASS_HZ),
+                Biquad::highpass(HIGHPASS_HZ),
+                Biquad::notch(150.0, NOTCH_Q),
+                Biquad::notch(250.0, NOTCH_Q),
+                Biquad::notch(350.0, NOTCH_Q),
+                Biquad::notch(450.0, NOTCH_Q),
+            ],
+        }
+    }
+
+    /// Прогоняет сэмплы через все звенья на месте.
+    fn process(&mut self, samples: &mut [f32]) {
+        for stage in &mut self.stages {
+            stage.process(samples);
+        }
+    }
+}
+
+/// Один biquad-фильтр (direct form II transposed).
+struct Biquad {
+    /// Нормированные коэффициенты (b0, b1, b2, a1, a2).
+    coeffs: [f32; 5],
+    /// Состояние фильтра.
+    state: [f32; 2],
+}
+
+impl Biquad {
+    /// ФВЧ Баттерворта (Q = 1/√2).
+    fn highpass(hz: f64) -> Self {
+        let w0 = 2.0 * std::f64::consts::PI * hz / TARGET_RATE as f64;
+        let (sin, cos) = w0.sin_cos();
+        let alpha = sin / (2.0 * std::f64::consts::FRAC_1_SQRT_2);
+        let a0 = 1.0 + alpha;
+        Self::new(
+            (1.0 + cos) / 2.0 / a0,
+            -(1.0 + cos) / a0,
+            (1.0 + cos) / 2.0 / a0,
+            -2.0 * cos / a0,
+            (1.0 - alpha) / a0,
+        )
+    }
+
+    /// Режектор (notch) на частоту `hz` с добротностью `q`.
+    fn notch(hz: f64, q: f64) -> Self {
+        let w0 = 2.0 * std::f64::consts::PI * hz / TARGET_RATE as f64;
+        let (sin, cos) = w0.sin_cos();
+        let alpha = sin / (2.0 * q);
+        let a0 = 1.0 + alpha;
+        Self::new(
+            1.0 / a0,
+            -2.0 * cos / a0,
+            1.0 / a0,
+            -2.0 * cos / a0,
+            (1.0 - alpha) / a0,
+        )
+    }
+
+    fn new(b0: f64, b1: f64, b2: f64, a1: f64, a2: f64) -> Self {
+        Self {
+            coeffs: [b0 as f32, b1 as f32, b2 as f32, a1 as f32, a2 as f32],
+            state: [0.0; 2],
+        }
+    }
+
+    fn process(&mut self, samples: &mut [f32]) {
+        let [b0, b1, b2, a1, a2] = self.coeffs;
+        let [s1, s2] = &mut self.state;
+        for s in samples.iter_mut() {
+            let x = *s;
+            let y = b0 * x + *s1;
+            *s1 = b1 * x - a1 * y + *s2;
+            *s2 = b2 * x - a2 * y;
+            *s = y;
+        }
+    }
+}
+
+/// Открывает микрофон по умолчанию и запускает захват. Возвращает поток (его нужно
+/// держать живым) и частоту устройства.
+fn open_microphone(raw_tx: Sender<Vec<f32>>) -> Result<(cpal::Stream, u32)> {
+    let host = cpal::default_host();
+    let device = host
+        .default_input_device()
+        .context("микрофон не найден: в системе нет устройства ввода по умолчанию")?;
+    let supported = device
+        .default_input_config()
+        .context("не удалось получить формат микрофона по умолчанию")?;
+
+    let format = supported.sample_format();
+    let config = supported.config();
+    let rate = config.sample_rate;
+    let channels = config.channels as usize;
+
+    let name = device
+        .description()
+        .map(|d| d.name().to_owned())
+        .unwrap_or_else(|_| "неизвестное устройство".to_owned());
+    eprintln!("[mic] {name}: {rate} Гц, {channels} кан.");
+
+    let stream = match format {
+        SampleFormat::F32 => build::<f32>(&device, config, channels, raw_tx),
+        SampleFormat::I16 => build::<i16>(&device, config, channels, raw_tx),
+        SampleFormat::U16 => build::<u16>(&device, config, channels, raw_tx),
+        other => bail!("формат сэмплов микрофона не поддержан: {other:?} (нужен F32, I16 или U16)"),
+    }?;
+    stream.play().context("не удалось запустить захват с микрофона")?;
+    Ok((stream, rate))
+}
+
+/// Создаёт входной поток для формата сэмплов `T`.
+/// Колбэк работает на аудио-потоке: конвертация в f32, сведение каналов в моно
+/// (среднее) и отправка в канал; ошибка отправки (закрытый канал) игнорируется.
+fn build<T>(
+    device: &cpal::Device,
+    config: StreamConfig,
+    channels: usize,
+    raw_tx: Sender<Vec<f32>>,
+) -> Result<cpal::Stream>
+where
+    T: SizedSample,
+    f32: FromSample<T>,
+{
+    let stream = device
+        .build_input_stream(
+            config,
+            move |samples: &[T], _: &cpal::InputCallbackInfo| {
+                let frames = samples.len() / channels;
+                if frames == 0 {
+                    return;
+                }
+                let mut mono = Vec::with_capacity(frames);
+                for frame in samples.chunks_exact(channels) {
+                    let sum: f32 = frame.iter().map(|s| s.to_sample::<f32>()).sum();
+                    let avg = sum / channels as f32;
+                    // NaN/∞ от сломанного драйвера превращаем в тишину.
+                    mono.push(if avg.is_finite() { avg } else { 0.0 });
+                }
+                let _ = raw_tx.send(mono);
+            },
+            |e: cpal::Error| eprintln!("[mic] ошибка потока: {e} ({:?})", e.kind()),
+            None,
+        )
+        .context("не удалось открыть входной поток микрофона")?;
+    Ok(stream)
+}
+
+/// Потоковый ресемплер в 16 кГц (FFT, rubato). При 16 кГц на устройстве не создаётся.
+struct StreamResampler {
+    /// `None`, если частота устройства уже 16 кГц — сэмплы идут насквозь.
+    fft: Option<Fft<f32>>,
+    /// Входные сэмплы, ещё не составившие полный чанк ресемплера.
+    pending: Vec<f32>,
+    /// Выходной буфер одного чанка (размер из ресемплера).
+    scratch: Vec<f32>,
+    /// Задержка старта FFT в выходных сэмплах: выбрасываем её из начала потока.
+    delay: usize,
+}
+
+impl StreamResampler {
+    fn new(from: u32) -> Result<Self> {
+        if from == TARGET_RATE {
+            return Ok(Self { fft: None, pending: Vec::new(), scratch: Vec::new(), delay: 0 });
+        }
+        let fft = Fft::<f32>::new(
+            from as usize,
+            TARGET_RATE as usize,
+            RESAMPLE_CHUNK,
+            1,
+            FixedSync::Both,
+        )
+        .map_err(|e| anyhow!("не удалось создать ресемплер {from} Гц → {TARGET_RATE} Гц: {e}"))?;
+        let delay = fft.output_delay();
+        let scratch = vec![0.0; fft.output_frames_max()];
+        Ok(Self { fft: Some(fft), pending: Vec::new(), scratch, delay })
+    }
+
+    /// Добавляет моно-сэмплы с частотой устройства и дописывает готовые 16 кГц в `out`.
+    fn push(&mut self, input: &[f32], out: &mut Vec<f32>) {
+        let Some(fft) = self.fft.as_mut() else {
+            out.extend_from_slice(input);
+            return;
+        };
+        self.pending.extend_from_slice(input);
+        let need = fft.input_frames_next();
+        let mut offset = 0;
+        while self.pending.len() - offset >= need {
+            let n = process_chunk(fft, &self.pending[offset..offset + need], &mut self.scratch);
+            offset += need;
+            // Срезаем начальную задержку FFT с первых чанков.
+            let skip = self.delay.min(n);
+            self.delay -= skip;
+            out.extend_from_slice(&self.scratch[skip..n]);
+        }
+        self.pending.drain(..offset);
+    }
+}
+
+/// Один чанк через rubato; возвращает число записанных выходных сэмплов.
+fn process_chunk(fft: &mut Fft<f32>, input: &[f32], out: &mut [f32]) -> usize {
+    let frames = out.len();
+    let input = InterleavedSlice::new(input, 1, input.len()).expect("входной буфер: 1 канал");
+    let mut out = InterleavedSlice::new_mut(out, 1, frames).expect("выходной буфер: 1 канал");
+    fft.process_into_buffer(&input, &mut out, None)
+        .expect("размеры буферов взяты из ресемплера")
+        .1
+}
+
+/// Кадры 16 кГц → VAD (earshot) → конечный автомат сегментатора → сегменты в канал.
+struct Vad {
+    detector: Box<Detector>,
+    /// Текущий неполный кадр (256 сэмплов).
+    frame: [f32; FRAME],
+    frame_len: usize,
+    /// Кольцо последних PRE_ROLL_FRAMES кадров до начала речи (Idle).
+    preroll: VecDeque<[f32; FRAME]>,
+    /// Кадры текущего сегмента (Speech).
+    segment: Vec<[f32; FRAME]>,
+    /// Идёт ли сейчас запись сегмента.
+    active: bool,
+    /// Кадров с score >= SPEECH_THRESHOLD в текущем сегменте.
+    voiced: usize,
+    /// Кадров тишины (score < SILENCE_THRESHOLD) подряд в текущем сегменте.
+    quiet: usize,
+    /// Длина сегмента (в кадрах) до конца последнего громкого кадра.
+    last_loud: usize,
+    /// Канал готовых сегментов.
+    tx: Sender<Vec<f32>>,
+}
+
+impl Vad {
+    fn new(tx: Sender<Vec<f32>>) -> Self {
+        Self {
+            detector: Detector::default_boxed(),
+            frame: [0.0; FRAME],
+            frame_len: 0,
+            preroll: VecDeque::with_capacity(PRE_ROLL_FRAMES + 1),
+            segment: Vec::with_capacity(MAX_SEGMENT_FRAMES),
+            active: false,
+            voiced: 0,
+            quiet: 0,
+            last_loud: 0,
+            tx,
+        }
+    }
+
+    /// Принимает 16 кГц сэмплы произвольными кусками, режет их на кадры по 256.
+    /// Возвращает false, если приёмник сегментов закрыт (пора завершать поток).
+    fn push_16k(&mut self, mut pcm: &[f32]) -> bool {
+        while !pcm.is_empty() {
+            let take = (FRAME - self.frame_len).min(pcm.len());
+            self.frame[self.frame_len..self.frame_len + take].copy_from_slice(&pcm[..take]);
+            self.frame_len += take;
+            pcm = &pcm[take..];
+            if self.frame_len == FRAME {
+                self.frame_len = 0;
+                if !self.on_frame() {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Обрабатывает один полный кадр: score VAD и шаг конечного автомата.
+    fn on_frame(&mut self) -> bool {
+        // Earshot ждёт значения в [-1, 1]; ресемплинг может чуть перескочить шкалу.
+        let mut frame = self.frame;
+        for s in &mut frame {
+            *s = s.clamp(-1.0, 1.0);
+        }
+        let score = self.detector.predict_f32(&frame);
+
+        if !self.active {
+            // Idle: копим пре-ролл; уверенно громкий кадр запускает сегмент.
+            if score >= START_THRESHOLD {
+                self.active = true;
+                self.voiced = 1;
+                self.quiet = 0;
+                self.segment.clear();
+                self.segment.extend(self.preroll.drain(..));
+                self.segment.push(frame);
+                self.last_loud = self.segment.len();
+            } else {
+                if self.preroll.len() == PRE_ROLL_FRAMES {
+                    self.preroll.pop_front();
+                }
+                self.preroll.push_back(frame);
+            }
+            return true;
+        }
+
+        // Speech: копим кадры, считаем речь и тишину.
+        self.segment.push(frame);
+        if score >= SPEECH_THRESHOLD {
+            self.voiced += 1;
+            self.quiet = 0;
+            self.last_loud = self.segment.len();
+        } else if score < SILENCE_THRESHOLD {
+            self.quiet += 1;
+        }
+        // 0.4..0.5 — нейтральный кадр: счётчики не меняются.
+
+        if self.quiet >= SILENCE_FRAMES {
+            // Конец по тишине: оставляем TAIL_MS после последнего громкого кадра.
+            let keep = (self.last_loud + TAIL_FRAMES).min(self.segment.len());
+            return self.finish(keep);
+        }
+        if self.segment.len() >= MAX_SEGMENT_FRAMES {
+            // Достигли 8 с — отрезаем и отправляем как есть.
+            return self.finish(self.segment.len());
+        }
+        true
+    }
+
+    /// Завершает сегмент: отправляет первые `keep` кадров в канал, если реальной
+    /// речи набралось >= MIN_SPEECH_MS, иначе выбрасывает. Сбрасывает автомат в Idle.
+    /// Возвращает false, если канал закрыт.
+    fn finish(&mut self, keep: usize) -> bool {
+        let keep = keep.min(self.segment.len());
+        let pcm = if self.voiced >= MIN_SPEECH_FRAMES {
+            let mut pcm = Vec::with_capacity(keep * FRAME);
+            for frame in &self.segment[..keep] {
+                pcm.extend_from_slice(frame);
+            }
+            Some(pcm)
+        } else {
+            None
+        };
+        self.active = false;
+        self.voiced = 0;
+        self.quiet = 0;
+        self.last_loud = 0;
+        self.segment.clear();
+        // Пре-ролл пуст: он был забран в сегмент при старте; Idle наберёт новый.
+        match pcm {
+            Some(pcm) => self.tx.send(pcm).is_ok(),
+            None => true,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Прогоняет сигнал 48 кГц через ресемплер кусками по 10 мс (как колбэки cpal).
+    fn resample_48k(input: &[f32]) -> Vec<f32> {
+        let mut r = StreamResampler::new(48_000).unwrap();
+        let mut out = Vec::new();
+        for chunk in input.chunks(480) {
+            r.push(chunk, &mut out);
+        }
+        out
+    }
+
+    fn rms(x: &[f32]) -> f32 {
+        (x.iter().map(|s| s * s).sum::<f32>() / x.len().max(1) as f32).sqrt()
+    }
+
+    #[test]
+    fn resampler_passes_silence() {
+        // Цифровая тишина не должна превращаться в шум (шум в микрофоне — реальный, не от FFT).
+        let out = resample_48k(&vec![0.0; 48_000]);
+        assert!(out.len() > 15_000, "len={}", out.len());
+        assert!(rms(&out) < 1e-6, "rms={}", rms(&out));
+    }
+
+    #[test]
+    fn resampler_keeps_sine() {
+        let input: Vec<f32> = (0..48_000)
+            .map(|i| (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 48_000.0).sin() * 0.3)
+            .collect();
+        let out = resample_48k(&input);
+        let expected = 0.3 / 2f32.sqrt();
+        assert!((rms(&out) - expected).abs() < 0.02, "rms={}", rms(&out));
+        let zc = out.windows(2).filter(|w| w[0] <= 0.0 && w[1] > 0.0).count();
+        let freq = zc as f32 * 16_000.0 / out.len() as f32;
+        assert!((freq - 440.0).abs() < 5.0, "freq={freq}");
+    }
+
+    fn tone(hz: f32) -> Vec<f32> {
+        (0..16_000)
+            .map(|i| (2.0 * std::f32::consts::PI * hz * i as f32 / 16_000.0).sin() * 0.3)
+            .collect()
+    }
+
+    #[test]
+    fn filter_kills_hum_and_keeps_speech() {
+        // Гул 50 Гц и гармоники 150/250/350/450 Гц должны давиться, речь (300 Гц, 1 кГц) — проходить.
+        for hz in [50.0, 150.0, 250.0, 350.0, 450.0] {
+            let input = tone(hz);
+            let mut out = input.clone();
+            PreFilter::new().process(&mut out);
+            let ratio = rms(&out[2000..]) / rms(&input[2000..]);
+            assert!(ratio < 0.1, "{hz} Гц: ratio={ratio:.3}");
+        }
+        for (hz, min_ratio) in [(300.0, 0.7), (1000.0, 0.95)] {
+            let input = tone(hz);
+            let mut out = input.clone();
+            PreFilter::new().process(&mut out);
+            let ratio = rms(&out[2000..]) / rms(&input[2000..]);
+            assert!(ratio > min_ratio, "{hz} Гц: ratio={ratio:.3}");
+        }
+    }
+}

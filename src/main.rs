@@ -1,0 +1,152 @@
+mod actions;
+mod audio;
+mod commands;
+mod recognizer;
+
+use std::{
+    env, process,
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, anyhow};
+use commands::Command;
+
+fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+
+    match args.as_slice() {
+        [] => {
+            if let Err(e) = listen() {
+                eprintln!("[voice-cmd] ошибка: {e:#}");
+                process::exit(1);
+            }
+        }
+        ["-h" | "--help" | "help"] => print_help(),
+        ["wav", path] => {
+            if let Err(e) = transcribe_wav(path) {
+                eprintln!("[voice-cmd] ошибка: {e:#}");
+                process::exit(1);
+            }
+        }
+        ["test", what] => {
+            let cmd = match *what {
+                "pause" => Command::TogglePause,
+                "up" => Command::VolumeUp,
+                "down" => Command::VolumeDown,
+                "seek" => Command::SeekForward,
+                "back" => Command::SeekBackward,
+                "next" => Command::NextTrack,
+                "prev" => Command::PreviousTrack,
+                "mute" => Command::ToggleMute,
+                "fullscreen" => Command::ToggleFullscreen,
+                other => {
+                    eprintln!("[voice-cmd] неизвестная команда test: {other}");
+                    usage_error();
+                }
+            };
+            match actions::perform(cmd) {
+                Ok(()) => println!("ok"),
+                Err(e) => {
+                    eprintln!("[cmd] {cmd:?} — ошибка: {e}");
+                    process::exit(1);
+                }
+            }
+        }
+        _ => usage_error(),
+    }
+}
+
+fn print_help() {
+    println!("voice-cmd — голосовое управление плеером и звуком (Windows)\n");
+    println!("  voice-cmd                 слушать микрофон и выполнять команды");
+    println!("  voice-cmd test <команда>  проверить действие:");
+    println!("                            pause | up | down | seek | back | next | prev | mute | fullscreen");
+    println!("  voice-cmd wav <файл.wav>  распознать WAV (16 кГц, моно, PCM16) без выполнения");
+    println!("  voice-cmd -h | --help     показать эту справку\n");
+    println!("Голосовые команды:");
+    println!("  «перемотай» / «назад»     ±10 с (стрелки ←/→ в активное окно)");
+    println!("  «пауза»                   play/pause");
+    println!("  «громче» / «тише»         громкость ±10%");
+    println!("  «выключи звук»            mute (вкл/выкл)");
+    println!("  «следующий» / «предыдущий»  следующий / предыдущий трек или видео");
+    println!("  «во весь экран»           полный экран (клавиша F: YouTube, VLC)");
+}
+
+/// Отладочный режим: распознать WAV-файл (16 кГц, моно, PCM16) и показать текст и
+/// разобранную команду, ничего не выполняя. Удобно проверять модель без микрофона.
+fn transcribe_wav(path: &str) -> anyhow::Result<()> {
+    let mut reader = hound::WavReader::open(path).with_context(|| format!("открываю {path}"))?;
+    let spec = reader.spec();
+    anyhow::ensure!(
+        spec.sample_rate == 16_000
+            && spec.channels == 1
+            && spec.bits_per_sample == 16
+            && spec.sample_format == hound::SampleFormat::Int,
+        "нужен WAV 16 кГц, моно, PCM16 (а тут {} Гц, {} кан., {} бит)",
+        spec.sample_rate,
+        spec.channels,
+        spec.bits_per_sample
+    );
+    let pcm: Vec<f32> = reader
+        .samples::<i16>()
+        .map(|s| s.map(|v| v as f32 / 32768.0))
+        .collect::<Result<_, _>>()?;
+
+    let recognizer = recognizer::Recognizer::load()?;
+    let t = Instant::now();
+    let text = recognizer.transcribe(&pcm)?;
+    println!("«{}» ({} мс)", text.trim(), t.elapsed().as_millis());
+    match commands::parse(&text) {
+        Some(cmd) => println!("команда: {cmd:?}"),
+        None => println!("команда: нет"),
+    }
+    Ok(())
+}
+
+fn usage_error() -> ! {
+    print_help();
+    process::exit(2);
+}
+
+fn listen() -> anyhow::Result<()> {
+    let recognizer = recognizer::Recognizer::load()?;
+    let segments = audio::start()?;
+    eprintln!("[voice-cmd] слушаю… (Ctrl+C — выход)");
+
+    const COOLDOWN: Duration = Duration::from_millis(1500);
+    let mut last: Option<Instant> = None;
+
+    while let Ok(pcm) = segments.recv() {
+        if last.is_some_and(|t| t.elapsed() < COOLDOWN) {
+            continue;
+        }
+
+        let t = Instant::now();
+        let text = match recognizer.transcribe(&pcm) {
+            Ok(text) => text,
+            Err(e) => {
+                eprintln!("[rec] ошибка распознавания: {e}");
+                continue;
+            }
+        };
+        eprintln!(
+            "[rec] {:.1} с → «{}» ({} мс)",
+            pcm.len() as f32 / 16000.0,
+            text.trim(),
+            t.elapsed().as_millis()
+        );
+
+        if let Some(cmd) = commands::parse(&text) {
+            match actions::perform(cmd) {
+                Ok(()) => {
+                    last = Some(Instant::now());
+                    eprintln!("[cmd] {cmd:?} — выполнено");
+                }
+                Err(e) => eprintln!("[cmd] {cmd:?} — ошибка: {e}"),
+            }
+        }
+    }
+
+    Err(anyhow!("поток захвата звука завершился"))
+}
