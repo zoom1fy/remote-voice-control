@@ -5,8 +5,9 @@
 //! Аудио-колбэк cpal только конвертирует сэмплы в моно f32 и шлёт их в канал.
 
 use std::collections::VecDeque;
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::thread;
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -47,6 +48,12 @@ const RESAMPLE_CHUNK: usize = 240;
 const HIGHPASS_HZ: f64 = 180.0;
 /// Добротность режекторов на гармониках гула: при 250 Гц полоса ~17 Гц.
 const NOTCH_Q: f64 = 15.0;
+/// Как часто просыпаться, чтобы проверить, жив ли поток микрофона.
+const POLL_INTERVAL: Duration = Duration::from_millis(250);
+/// Сколько нет данных от микрофона, чтобы считать поток зависшим и переоткрыть его, мс.
+const IDLE_REOPEN_MS: u32 = 3000;
+/// Пауза перед повторной попыткой открыть микрофон.
+const RECOVERY_DELAY: Duration = Duration::from_millis(500);
 
 /// Кадров VAD в `ms` миллисекундах (с округлением вверх).
 const fn frames(ms: usize) -> usize {
@@ -93,39 +100,80 @@ pub fn start() -> Result<Receiver<Event>> {
 }
 
 /// Всё в одном фоновом потоке: открытие микрофона, ресемплинг, VAD, сегментация.
+/// Если поток микрофона оборвался (USB выдернули, драйвер сбоит) или данные перестали
+/// идти — переоткрывает устройство и продолжает слушать.
 fn run(seg_tx: Sender<Event>, ready_tx: Sender<Result<()>>) {
-    // Сырые моно-сэмплы с частотой устройства: аудио-колбэк → этот поток.
-    let (raw_tx, raw_rx) = channel::<Vec<f32>>();
-
-    let opened = open_microphone(raw_tx).and_then(|(stream, rate)| {
-        let resampler = StreamResampler::new(rate)?;
-        Ok((stream, resampler))
-    });
-    let (stream, mut resampler) = match opened {
-        Ok(v) => v,
-        Err(e) => {
-            let _ = ready_tx.send(Err(e));
-            return;
-        }
-    };
     let mut vad = Vad::new(seg_tx);
     let mut filter = PreFilter::new();
-    let _ = ready_tx.send(Ok(()));
+    // Результат самой первой попытки открыть микрофон уходит в `start()`.
+    let mut announced = false;
 
-    // Поток cpal живёт, пока крутится цикл; выходим, когда получатель сегментов
-    // закрыт (программа завершается) — тогда stream дропнется и захват остановится.
-    let mut pcm = Vec::new();
-    while let Ok(mono) = raw_rx.recv() {
-        pcm.clear();
-        resampler.push(&mono, &mut pcm);
-        // Чистим звук до VAD: гул 50 Гц и его гармоники заставляли earshot видеть «речь»
-        // в тишине. Распознавателю тоже уходит очищенный звук (сегменты собираются из pcm).
-        filter.process(&mut pcm);
-        if !vad.push_16k(&pcm) {
-            break;
+    loop {
+        // Сырые моно-сэмплы с частотой устройства: аудио-колбэк → этот поток.
+        let (raw_tx, raw_rx) = channel::<Vec<f32>>();
+        // Сигнал от колбэка ошибок cpal: поток сломался, пора переоткрывать.
+        let (err_tx, err_rx) = channel::<()>();
+
+        let opened = open_microphone(raw_tx, err_tx).and_then(|(stream, rate)| {
+            let resampler = StreamResampler::new(rate)?;
+            Ok((stream, resampler))
+        });
+        let (stream, mut resampler) = match opened {
+            Ok(v) => v,
+            Err(e) => {
+                if announced {
+                    eprintln!("[mic] не удалось открыть микрофон: {e}; пробую снова");
+                } else {
+                    let _ = ready_tx.send(Err(e));
+                    announced = true;
+                }
+                thread::sleep(RECOVERY_DELAY);
+                continue;
+            }
+        };
+        if announced {
+            eprintln!("[mic] захват восстановлен");
+        } else {
+            let _ = ready_tx.send(Ok(()));
+            announced = true;
         }
+
+        // Поток cpal живёт, пока крутится цикл; выходим на переоткрытие, когда колбэк
+        // ошибок сообщил о сбое или данные не идут дольше IDLE_REOPEN_MS. Если закрыт
+        // приёмник событий (программа выходит) — завершаем поток совсем.
+        let mut pcm = Vec::new();
+        let mut silent_ms = 0u32;
+        loop {
+            match raw_rx.recv_timeout(POLL_INTERVAL) {
+                Ok(mono) => {
+                    silent_ms = 0;
+                    pcm.clear();
+                    resampler.push(&mono, &mut pcm);
+                    // Чистим звук до VAD: гул 50 Гц и его гармоники заставляли earshot
+                    // видеть «речь» в тишине. Распознавателю тоже уходит очищенный звук.
+                    filter.process(&mut pcm);
+                    if !vad.push_16k(&pcm) {
+                        return;
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    if err_rx.try_recv().is_ok() {
+                        eprintln!("[mic] поток прервался — переоткрываю");
+                        break;
+                    }
+                    silent_ms += POLL_INTERVAL.as_millis() as u32;
+                    if silent_ms >= IDLE_REOPEN_MS {
+                        eprintln!("[mic] нет данных {IDLE_REOPEN_MS} мс — переоткрываю");
+                        break;
+                    }
+                }
+                // Колбэк (и его отправитель) умер вместе с потоком.
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        drop(stream);
+        thread::sleep(RECOVERY_DELAY);
     }
-    drop(stream);
 }
 
 /// Чистка звука до VAD и распознавания: ФВЧ 180 Гц (два звена, 4-й порядок) и режекторы
@@ -218,8 +266,8 @@ impl Biquad {
 }
 
 /// Открывает микрофон по умолчанию и запускает захват. Возвращает поток (его нужно
-/// держать живым) и частоту устройства.
-fn open_microphone(raw_tx: Sender<Vec<f32>>) -> Result<(cpal::Stream, u32)> {
+/// держать живым) и частоту устройства. Ошибки потока cpal шлёт в `err_tx`.
+fn open_microphone(raw_tx: Sender<Vec<f32>>, err_tx: Sender<()>) -> Result<(cpal::Stream, u32)> {
     let host = cpal::default_host();
     let device = host
         .default_input_device()
@@ -240,9 +288,9 @@ fn open_microphone(raw_tx: Sender<Vec<f32>>) -> Result<(cpal::Stream, u32)> {
     eprintln!("[mic] {name}: {rate} Гц, {channels} кан.");
 
     let stream = match format {
-        SampleFormat::F32 => build::<f32>(&device, config, channels, raw_tx),
-        SampleFormat::I16 => build::<i16>(&device, config, channels, raw_tx),
-        SampleFormat::U16 => build::<u16>(&device, config, channels, raw_tx),
+        SampleFormat::F32 => build::<f32>(&device, config, channels, raw_tx, err_tx),
+        SampleFormat::I16 => build::<i16>(&device, config, channels, raw_tx, err_tx),
+        SampleFormat::U16 => build::<u16>(&device, config, channels, raw_tx, err_tx),
         other => bail!("формат сэмплов микрофона не поддержан: {other:?} (нужен F32, I16 или U16)"),
     }?;
     stream.play().context("не удалось запустить захват с микрофона")?;
@@ -257,6 +305,7 @@ fn build<T>(
     config: StreamConfig,
     channels: usize,
     raw_tx: Sender<Vec<f32>>,
+    err_tx: Sender<()>,
 ) -> Result<cpal::Stream>
 where
     T: SizedSample,
@@ -279,7 +328,10 @@ where
                 }
                 let _ = raw_tx.send(mono);
             },
-            |e: cpal::Error| eprintln!("[mic] ошибка потока: {e} ({:?})", e.kind()),
+            move |e: cpal::Error| {
+                eprintln!("[mic] ошибка потока: {e} ({:?})", e.kind());
+                let _ = err_tx.send(());
+            },
             None,
         )
         .context("не удалось открыть входной поток микрофона")?;
