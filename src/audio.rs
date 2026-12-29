@@ -55,10 +55,19 @@ const MAX_SEGMENT_FRAMES: usize = frames(MAX_SEGMENT_MS); // 500 кадров
 const MIN_SPEECH_FRAMES: usize = frames(MIN_SPEECH_MS); // 13 кадров
 const TAIL_FRAMES: usize = frames(TAIL_MS); // 13 кадров
 
+/// События аудиопайплайна для главного потока.
+#[derive(Debug)]
+pub enum Event {
+    /// Началась речь (сегмент ещё копится) — можно прогреть GPU, пока человек говорит.
+    SpeechStarted,
+    /// Готовый сегмент речи: 16 кГц, моно, f32 в [-1, 1].
+    Segment(Vec<f32>),
+}
+
 /// Запускает прослушивание микрофона в фоновом потоке.
-/// Возвращает канал с готовыми сегментами речи: 16 кГц, моно, f32 в [-1, 1].
-pub fn start() -> Result<Receiver<Vec<f32>>> {
-    let (seg_tx, seg_rx) = channel::<Vec<f32>>();
+/// Возвращает канал событий: начало речи и готовые сегменты.
+pub fn start() -> Result<Receiver<Event>> {
+    let (seg_tx, seg_rx) = channel::<Event>();
     // Через ready поток сообщает, удалось ли открыть микрофон: ошибка должна
     // вернуться из start(), а не потеряться в фоне.
     let (ready_tx, ready_rx) = channel::<Result<()>>();
@@ -76,7 +85,7 @@ pub fn start() -> Result<Receiver<Vec<f32>>> {
 }
 
 /// Всё в одном фоновом потоке: открытие микрофона, ресемплинг, VAD, сегментация.
-fn run(seg_tx: Sender<Vec<f32>>, ready_tx: Sender<Result<()>>) {
+fn run(seg_tx: Sender<Event>, ready_tx: Sender<Result<()>>) {
     // Сырые моно-сэмплы с частотой устройства: аудио-колбэк → этот поток.
     let (raw_tx, raw_rx) = channel::<Vec<f32>>();
 
@@ -348,12 +357,12 @@ struct Vad {
     quiet: usize,
     /// Длина сегмента (в кадрах) до конца последнего громкого кадра.
     last_loud: usize,
-    /// Канал готовых сегментов.
-    tx: Sender<Vec<f32>>,
+    /// Канал событий для главного потока.
+    tx: Sender<Event>,
 }
 
 impl Vad {
-    fn new(tx: Sender<Vec<f32>>) -> Self {
+    fn new(tx: Sender<Event>) -> Self {
         Self {
             detector: Detector::default_boxed(),
             frame: [0.0; FRAME],
@@ -398,6 +407,10 @@ impl Vad {
         if !self.active {
             // Idle: копим пре-ролл; уверенно громкий кадр запускает сегмент.
             if score >= START_THRESHOLD {
+                // Сообщаем сразу: главный поток успеет прогреть GPU, пока человек говорит.
+                if self.tx.send(Event::SpeechStarted).is_err() {
+                    return false;
+                }
                 self.active = true;
                 self.voiced = 1;
                 self.quiet = 0;
@@ -458,7 +471,7 @@ impl Vad {
         self.segment.clear();
         // Пре-ролл пуст: он был забран в сегмент при старте; Idle наберёт новый.
         match pcm {
-            Some(pcm) => self.tx.send(pcm).is_ok(),
+            Some(pcm) => self.tx.send(Event::Segment(pcm)).is_ok(),
             None => true,
         }
     }

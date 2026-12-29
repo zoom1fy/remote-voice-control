@@ -111,39 +111,50 @@ fn usage_error() -> ! {
 
 fn listen() -> anyhow::Result<()> {
     let recognizer = recognizer::Recognizer::load()?;
-    let segments = audio::start()?;
+    let events = audio::start()?;
     eprintln!("[voice-cmd] слушаю… (Ctrl+C — выход)");
 
     const COOLDOWN: Duration = Duration::from_millis(1500);
     let mut last: Option<Instant> = None;
 
-    while let Ok(pcm) = segments.recv() {
-        if last.is_some_and(|t| t.elapsed() < COOLDOWN) {
-            continue;
-        }
-
-        let t = Instant::now();
-        let text = match recognizer.transcribe(&pcm) {
-            Ok(text) => text,
-            Err(e) => {
-                eprintln!("[rec] ошибка распознавания: {e}");
-                continue;
-            }
-        };
-        eprintln!(
-            "[rec] {:.1} с → «{}» ({} мс)",
-            pcm.len() as f32 / 16000.0,
-            text.trim(),
-            t.elapsed().as_millis()
-        );
-
-        if let Some(cmd) = commands::parse(&text) {
-            match actions::perform(cmd) {
-                Ok(()) => {
-                    last = Some(Instant::now());
-                    eprintln!("[cmd] {cmd:?} — выполнено");
+    while let Ok(event) = events.recv() {
+        match event {
+            // Началась речь — греем GPU, пока человек говорит (иначе после простоя
+            // распознавание идёт на 210 МГц ~170 мс вместо ~40 мс).
+            audio::Event::SpeechStarted => {
+                if !last.is_some_and(|t| t.elapsed() < COOLDOWN) {
+                    recognizer.warm_up();
                 }
-                Err(e) => eprintln!("[cmd] {cmd:?} — ошибка: {e}"),
+            }
+            audio::Event::Segment(pcm) => {
+                if last.is_some_and(|t| t.elapsed() < COOLDOWN) {
+                    continue;
+                }
+
+                let t = Instant::now();
+                let text = match recognizer.transcribe(&pcm) {
+                    Ok(text) => text,
+                    Err(e) => {
+                        eprintln!("[rec] ошибка распознавания: {e}");
+                        continue;
+                    }
+                };
+                eprintln!(
+                    "[rec] {:.1} с → «{}» ({} мс)",
+                    pcm.len() as f32 / 16000.0,
+                    text.trim(),
+                    t.elapsed().as_millis()
+                );
+
+                if let Some(cmd) = commands::parse(&text) {
+                    match actions::perform(cmd) {
+                        Ok(()) => {
+                            last = Some(Instant::now());
+                            eprintln!("[cmd] {cmd:?} — выполнено");
+                        }
+                        Err(e) => eprintln!("[cmd] {cmd:?} — ошибка: {e}"),
+                    }
+                }
             }
         }
     }
