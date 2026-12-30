@@ -59,6 +59,15 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
         [] => Ok(Cli::Listen),
         ["-h" | "--help" | "help"] => Ok(Cli::Help),
         ["wav", path] => Ok(Cli::Wav((*path).to_string())),
+        // `test vol 50` — абсолютная громкость 0–100.
+        ["test", "vol", pct] => {
+            let n: u8 = pct
+                .parse()
+                .ok()
+                .filter(|n| *n <= 100)
+                .ok_or_else(|| format!("громкость должна быть числом 0–100: {pct}"))?;
+            Ok(Cli::Test(Command::SetVolume(n)))
+        }
         ["test", what] => test_command(what)
             .map(Cli::Test)
             .ok_or_else(|| format!("неизвестная команда test: {what}")),
@@ -71,10 +80,12 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
 fn test_command(what: &str) -> Option<Command> {
     Some(match what {
         "pause" => Command::TogglePause,
+        "stop" => Command::StopPlayback,
         "up" => Command::VolumeUp,
         "down" => Command::VolumeDown,
         "seek" => Command::SeekForward,
         "back" => Command::SeekBackward,
+        "start" => Command::SeekStart,
         "next" => Command::NextTrack,
         "prev" => Command::PreviousTrack,
         "mute" => Command::ToggleMute,
@@ -94,17 +105,22 @@ fn print_help() {
     println!("voice-cmd — голосовое управление плеером и звуком (Windows)\n");
     println!("  voice-cmd                 слушать микрофон и выполнять команды");
     println!("  voice-cmd test <команда>  проверить действие:");
-    println!("      pause | up | down | mute | seek | back | next | prev | fullscreen");
+    println!("      pause | stop | up | down | mute | seek | back | start | next | prev | fullscreen");
     println!("      faster | slower | tabnext | tabprev | desktop | refresh | lock");
+    println!("  voice-cmd test vol <0-100>  выставить громкость");
     println!("  voice-cmd wav <файл.wav>  распознать WAV (16 кГц, моно, PCM16) без выполнения");
     println!("  voice-cmd -h | --help     показать эту справку\n");
     println!("Команды принимаются только после слова-активатора «Рэм» (оно же в одной фразе:");
     println!("«Рэм, пауза»). Активация действует 5 с, после команды закрывается — это защищает");
-    println!("от речи из фильмов и роликов.\n");
+    println!("от речи из фильмов и роликов. В одной фразе можно несколько команд:");
+    println!("«Рэм, пауза и тише» — выполнятся обе по порядку.\n");
     println!("Голосовые команды:");
     println!("  «перемотай» / «назад»       ±10 с (стрелки ←/→ в активное окно)");
+    println!("  «в начало»                  в начало ролика (клавиша 0: YouTube)");
     println!("  «пауза»                     play/pause");
+    println!("  «стоп»                      стоп воспроизведения (медиа-клавиша stop)");
     println!("  «громче» / «тише»           громкость ±10%");
+    println!("  «громкость на 50»           абсолютная громкость 0–100% (и «звук на 50»)");
     println!("  «выключи звук»              mute (вкл/выкл)");
     println!("  «следующий» / «предыдущий»  следующий / предыдущий трек или видео");
     println!("  «быстрее» / «медленнее»     скорость: Shift+. / Shift+, (YouTube)");
@@ -116,7 +132,7 @@ fn print_help() {
 }
 
 /// Отладочный режим: распознать WAV-файл (16 кГц, моно, PCM16) и показать текст и
-/// разобранную команду, ничего не выполняя. Удобно проверять модель без микрофона.
+/// разобранные команды, ничего не выполняя. Удобно проверять модель без микрофона.
 fn transcribe_wav(path: &str) -> anyhow::Result<()> {
     let mut reader = hound::WavReader::open(path).with_context(|| format!("открываю {path}"))?;
     let spec = reader.spec();
@@ -139,11 +155,22 @@ fn transcribe_wav(path: &str) -> anyhow::Result<()> {
     let t = Instant::now();
     let text = recognizer.transcribe(&pcm)?;
     println!("«{}» ({} мс)", text.trim(), t.elapsed().as_millis());
-    match commands::parse_with_wake(&text) {
-        Parsed::WakeCommand(cmd) => println!("команда: {cmd:?} (после «Рэм»)"),
-        Parsed::Wake => println!("слово-активатор «Рэм», без команды"),
-        Parsed::Command(cmd) => println!("команда: {cmd:?} (сработает после «Рэм»)"),
-        Parsed::None => println!("команда: нет"),
+
+    let parsed = commands::parse_with_wake(&text);
+    if parsed.commands.is_empty() {
+        if parsed.wake {
+            println!("слово-активатор «Рэм», без команды");
+        } else {
+            println!("команда: нет");
+        }
+    } else {
+        let list: Vec<String> = parsed.commands.iter().map(|c| format!("{c:?}")).collect();
+        let note = if parsed.wake {
+            "после «Рэм»"
+        } else {
+            "сработает после «Рэм»"
+        };
+        println!("команды: {} ({note})", list.join(", "));
     }
     Ok(())
 }
@@ -165,13 +192,21 @@ fn listen() -> anyhow::Result<()> {
     // До какого момента команды принимаются без слова «Рэм» (после «Рэм»).
     let mut wake_until: Option<Instant> = None;
     let mut early = Early::new();
+    // Текущее высказывание: сколько его команд уже выполнено по частичным снимкам
+    // и не пропускаем ли его целиком (эхо команды, сказанной только что).
+    let mut done = 0usize;
+    let mut skip = false;
 
     while let Ok(event) = events.recv() {
-        let cooling = last.is_some_and(|t| t.elapsed() < COOLDOWN);
         match event {
-            audio::Event::SpeechStarted => early.reset(),
+            audio::Event::SpeechStarted => {
+                early.reset();
+                done = 0;
+                // Предыдущая команда только что выполнена — это эхо, высказывание пропускаем.
+                skip = last.is_some_and(|t| t.elapsed() < COOLDOWN);
+            }
             audio::Event::Partial(pcm) => {
-                if cooling {
+                if skip {
                     continue;
                 }
                 let t = Instant::now();
@@ -183,12 +218,12 @@ fn listen() -> anyhow::Result<()> {
                     }
                 };
                 // Какие команды принимаем: с «Рэм» в этой же фразе или пока открыто окно.
-                let (candidate, wake) =
-                    accept(commands::parse_with_wake(&text), awake(wake_until));
+                let (commands, wake) = accept(commands::parse_with_wake(&text), awake(wake_until));
                 if wake {
                     wake_signal(&mut wake_until, WAKE_WINDOW);
                 }
-                if let Some(cmd) = early.push(candidate) {
+                // Ждём подтверждения следующей ещё не выполненной команды (2 из 3 снимков).
+                if let Some(cmd) = early.push(commands.get(done).copied()) {
                     eprintln!(
                         "[rec] {:.1} с → «{}» ({} мс, раньше срока)",
                         pcm.len() as f32 / 16000.0,
@@ -196,12 +231,13 @@ fn listen() -> anyhow::Result<()> {
                         t.elapsed().as_millis()
                     );
                     execute(cmd, &mut last);
-                    wake_until = None;
+                    done += 1;
                 }
             }
             audio::Event::Segment(pcm) => {
                 early.reset();
-                if cooling {
+                if skip {
+                    skip = false;
                     continue;
                 }
                 let t = Instant::now();
@@ -218,12 +254,17 @@ fn listen() -> anyhow::Result<()> {
                     text.trim(),
                     t.elapsed().as_millis()
                 );
-                let (cmd, wake) = accept(commands::parse_with_wake(&text), awake(wake_until));
+                let (commands, wake) = accept(commands::parse_with_wake(&text), awake(wake_until));
                 if wake {
                     wake_signal(&mut wake_until, WAKE_WINDOW);
                 }
-                if let Some(cmd) = cmd {
+                // Выполняем то, что не успели по частичным снимкам, и остальные команды фразы.
+                for &cmd in commands.iter().skip(done) {
                     execute(cmd, &mut last);
+                }
+                done = done.max(commands.len());
+                if done > 0 {
+                    // Команды этого высказывания выполнены — окно после «Рэм» закрываем.
                     wake_until = None;
                 }
             }
@@ -233,15 +274,16 @@ fn listen() -> anyhow::Result<()> {
     Err(anyhow!("поток захвата звука завершился"))
 }
 
-/// Что делать с разобранной фразой: какую команду принять и надо ли открыть окно «Рэм».
-/// Без слова «Рэм» команда принимается только при уже открытом окне (`awake`).
-fn accept(parsed: Parsed, awake: bool) -> (Option<Command>, bool) {
-    match parsed {
-        Parsed::Wake => (None, true),
-        Parsed::WakeCommand(cmd) => (Some(cmd), true),
-        Parsed::Command(cmd) if awake => (Some(cmd), false),
-        Parsed::Command(_) | Parsed::None => (None, false),
-    }
+/// Что делать с разобранной фразой: какие команды принять и надо ли открыть окно «Рэм».
+/// Без слова «Рэм» команды принимаются только при уже открытом окне (`awake`).
+fn accept(parsed: Parsed, awake: bool) -> (Vec<Command>, bool) {
+    let wake = parsed.wake;
+    let commands = if wake || awake {
+        parsed.commands
+    } else {
+        Vec::new()
+    };
+    (commands, wake)
 }
 
 /// Открыто ли окно после слова «Рэм».
@@ -345,21 +387,21 @@ mod tests {
 
     #[test]
     fn wake_gate() {
-        use Command::{TogglePause as Pause, VolumeUp as Up};
-        use Parsed::{Command as Cmd, None as Nothing, Wake, WakeCommand};
-        // Без «Рэм» и без открытого окна команда не принимается.
-        assert_eq!(accept(Cmd(Up), false), (None, false));
-        // Окно уже открыто — команда принимается без «Рэм», окно не продлевается.
-        assert_eq!(accept(Cmd(Up), true), (Some(Up), false));
-        // «Рэм» открывает окно, команды в этой фразе нет.
-        assert_eq!(accept(Wake, false), (None, true));
-        assert_eq!(accept(Wake, true), (None, true));
-        // «Рэм, пауза» — команда сразу же, окно открывается.
-        assert_eq!(accept(WakeCommand(Pause), false), (Some(Pause), true));
-        assert_eq!(accept(WakeCommand(Pause), true), (Some(Pause), true));
+        use Command::{TogglePause as Pause, VolumeDown as Down, VolumeUp as Up};
+        let parsed = |wake: bool, cmds: &[Command]| Parsed { wake, commands: cmds.to_vec() };
+        // Без «Рэм» и без открытого окна команды не принимаются.
+        assert_eq!(accept(parsed(false, &[Up]), false), (vec![], false));
+        // Окно уже открыто — команды принимаются без «Рэм», окно не открывается заново.
+        assert_eq!(accept(parsed(false, &[Up, Down]), true), (vec![Up, Down], false));
+        // «Рэм» без команды открывает окно.
+        assert_eq!(accept(parsed(true, &[]), false), (vec![], true));
+        assert_eq!(accept(parsed(true, &[]), true), (vec![], true));
+        // «Рэм, пауза и тише» — все команды разом и флаг активации.
+        assert_eq!(accept(parsed(true, &[Pause, Down]), false), (vec![Pause, Down], true));
+        assert_eq!(accept(parsed(true, &[Pause]), true), (vec![Pause], true));
         // Мусор ничего не делает и окно не трогает.
-        assert_eq!(accept(Nothing, false), (None, false));
-        assert_eq!(accept(Nothing, true), (None, false));
+        assert_eq!(accept(parsed(false, &[]), false), (vec![], false));
+        assert_eq!(accept(parsed(false, &[]), true), (vec![], false));
     }
 
     #[test]
@@ -406,10 +448,12 @@ mod tests {
         // Все имена для `test <команда>` из справки.
         let all = [
             ("pause", Command::TogglePause),
+            ("stop", Command::StopPlayback),
             ("up", Command::VolumeUp),
             ("down", Command::VolumeDown),
             ("seek", Command::SeekForward),
             ("back", Command::SeekBackward),
+            ("start", Command::SeekStart),
             ("next", Command::NextTrack),
             ("prev", Command::PreviousTrack),
             ("mute", Command::ToggleMute),
@@ -425,11 +469,18 @@ mod tests {
         for (name, cmd) in all {
             assert_eq!(parse_args(&a(&["test", name])), Ok(Cli::Test(cmd)), "test {name}");
         }
+        assert_eq!(parse_args(&a(&["test", "vol", "50"])), Ok(Cli::Test(Command::SetVolume(50))));
+        assert_eq!(parse_args(&a(&["test", "vol", "0"])), Ok(Cli::Test(Command::SetVolume(0))));
+        assert_eq!(parse_args(&a(&["test", "vol", "100"])), Ok(Cli::Test(Command::SetVolume(100))));
 
         // Ошибки разбора: без паники, с понятным текстом.
         assert!(parse_args(&a(&["test"])).is_err());
         assert!(parse_args(&a(&["test", "nope"])).is_err());
         assert!(parse_args(&a(&["test", "up", "extra"])).is_err());
+        assert!(parse_args(&a(&["test", "vol"])).is_err());
+        assert!(parse_args(&a(&["test", "vol", "150"])).is_err());
+        assert!(parse_args(&a(&["test", "vol", "-5"])).is_err());
+        assert!(parse_args(&a(&["test", "vol", "abc"])).is_err());
         assert!(parse_args(&a(&["wav"])).is_err());
         assert!(parse_args(&a(&["wav", "a", "b"])).is_err());
         assert!(parse_args(&a(&["unknown"])).is_err());

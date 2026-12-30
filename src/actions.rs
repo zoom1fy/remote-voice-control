@@ -13,9 +13,10 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, MapVirtualKeyW, SendInput,
-    INPUT, INPUT_0, INPUT_KEYBOARD, VIRTUAL_KEY, VK_CONTROL, VK_D, VK_F, VK_F5, VK_L, VK_LEFT,
-    VK_LWIN, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK, VK_OEM_COMMA,
-    VK_OEM_PERIOD, VK_RIGHT, VK_SHIFT, VK_TAB, VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP,
+    INPUT, INPUT_0, INPUT_KEYBOARD, VIRTUAL_KEY, VK_0, VK_CONTROL, VK_D, VK_F, VK_F5, VK_L,
+    VK_LEFT, VK_LWIN, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK,
+    VK_MEDIA_STOP, VK_OEM_COMMA, VK_OEM_PERIOD, VK_RIGHT, VK_SHIFT, VK_TAB, VK_VOLUME_DOWN,
+    VK_VOLUME_MUTE, VK_VOLUME_UP,
 };
 
 use crate::commands::Command;
@@ -140,10 +141,11 @@ fn chord(mods: &[VIRTUAL_KEY], vk: VIRTUAL_KEY) -> Result<()> {
 
 // --- Громкость ----------------------------------------------------------------
 
-/// Меняет громкость устройства вывода по умолчанию на `delta` (0.10 = +10 %) через
-/// Core Audio: один вызов SetMasterVolumeLevelScalar (~1 мс) вместо пяти нажатий
-/// медиа-клавиш (~100 мс). Err — если COM или устройство недоступны.
-fn volume_step(delta: f32) -> Result<()> {
+/// Открывает громкость устройства вывода по умолчанию и вызывает `f`.
+/// Err — если COM или аудиоустройство недоступны.
+fn with_endpoint_volume(
+    f: impl FnOnce(&IAudioEndpointVolume) -> windows::core::Result<()>,
+) -> Result<()> {
     // Инициализируем COM на текущем потоке (повторный вызов безвреден).
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -151,11 +153,27 @@ fn volume_step(delta: f32) -> Result<()> {
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
         let device = enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia)?;
         let volume: IAudioEndpointVolume = device.Activate(CLSCTX_ALL, None)?;
-        let current = volume.GetMasterVolumeLevelScalar()?;
-        let next = (current + delta).clamp(0.0, 1.0);
-        volume.SetMasterVolumeLevelScalar(next, std::ptr::null())?;
+        f(&volume)?;
     }
     Ok(())
+}
+
+/// Меняет громкость устройства вывода по умолчанию на `delta` (0.10 = +10 %) через
+/// Core Audio: один вызов SetMasterVolumeLevelScalar (~1 мс) вместо пяти нажатий
+/// медиа-клавиш (~100 мс).
+fn volume_step(delta: f32) -> Result<()> {
+    with_endpoint_volume(|v| unsafe {
+        let current = v.GetMasterVolumeLevelScalar()?;
+        let next = (current + delta).clamp(0.0, 1.0);
+        v.SetMasterVolumeLevelScalar(next, std::ptr::null())
+    })
+}
+
+/// Устанавливает громкость устройства вывода по умолчанию: `level` в долях (0.0–1.0).
+fn volume_set(level: f32) -> Result<()> {
+    with_endpoint_volume(|v| unsafe {
+        v.SetMasterVolumeLevelScalar(level.clamp(0.0, 1.0), std::ptr::null())
+    })
 }
 
 // --- Команды ------------------------------------------------------------------
@@ -164,6 +182,8 @@ fn volume_step(delta: f32) -> Result<()> {
 pub fn perform(cmd: Command) -> Result<()> {
     match cmd {
         Command::TogglePause => tap(VK_MEDIA_PLAY_PAUSE),
+        // Стоп — отдельная медиа-клавиша (в отличие от паузы).
+        Command::StopPlayback => tap(VK_MEDIA_STOP),
         // Громкость — сразу через Core Audio; если он недоступен, запасной путь медиа-клавишами.
         Command::VolumeUp => {
             volume_step(VOLUME_STEP).or_else(|_| tap_n(VK_VOLUME_UP, VOLUME_PRESSES))
@@ -171,8 +191,12 @@ pub fn perform(cmd: Command) -> Result<()> {
         Command::VolumeDown => {
             volume_step(-VOLUME_STEP).or_else(|_| tap_n(VK_VOLUME_DOWN, VOLUME_PRESSES))
         }
+        // Абсолютная громкость 0–100 % — только через Core Audio.
+        Command::SetVolume(pct) => volume_set(f32::from(pct) / 100.0),
         Command::SeekForward => seek(VK_RIGHT),
         Command::SeekBackward => seek(VK_LEFT),
+        // «В начало» — клавиша 0 (YouTube: переход к началу ролика).
+        Command::SeekStart => tap(VK_0),
         Command::NextTrack => tap(VK_MEDIA_NEXT_TRACK),
         Command::PreviousTrack => tap(VK_MEDIA_PREV_TRACK),
         Command::ToggleMute => tap(VK_VOLUME_MUTE),

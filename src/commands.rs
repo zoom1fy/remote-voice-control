@@ -1,4 +1,4 @@
-//! Распознанный текст → команда. Чистая логика, без ввода-вывода.
+//! Распознанный текст → команды. Чистая логика, без ввода-вывода.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Command {
@@ -6,10 +6,16 @@ pub enum Command {
     SeekForward,
     /// «назад» — −10 секунд назад.
     SeekBackward,
+    /// «в начало» — в начало ролика (клавиша `0` в YouTube).
+    SeekStart,
     /// «пауза» — play/pause.
     TogglePause,
+    /// «стоп» — остановить воспроизведение (медиа-клавиша stop).
+    StopPlayback,
     VolumeUp,
     VolumeDown,
+    /// «громкость на 50» — установить громкость 0–100 %.
+    SetVolume(u8),
     /// «выключи звук» — включить/выключить звук (mute).
     ToggleMute,
     /// «следующий» — следующий трек/видео.
@@ -39,6 +45,7 @@ pub const HOTWORDS: &[&str] = &[
     "перемотай",
     "назад",
     "пауза",
+    "стоп",
     "громче",
     "тише",
     "следующий",
@@ -56,17 +63,13 @@ pub const HOTWORDS: &[&str] = &[
 /// Варианты — как его может написать распознаватель: «рем» (через «е») и «рым».
 pub const WAKE_WORDS: &[&str] = &["рэм", "рем", "рым"];
 
-/// Результат разбора фразы с учётом слова-активатора.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Parsed {
-    /// Ни активатора, ни команды.
-    None,
-    /// Есть активатор, но команды после него в этой же фразе нет («Рэм»).
-    Wake,
-    /// Активатор и команда сразу после него: «Рэм, пауза».
-    WakeCommand(Command),
-    /// Команда без активатора — сработает, только если окно после «Рэм» уже открыто.
-    Command(Command),
+/// Результат разбора фразы: есть ли слово-активатор и какие команды после него.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Parsed {
+    /// Встретилось слово-активатор («Рэм»).
+    pub wake: bool,
+    /// Команды в порядке произнесения (после активатора, если он есть).
+    pub commands: Vec<Command>,
 }
 
 // Словари ключевых слов — всё в одном месте. Слова записаны в нормализованном виде
@@ -77,13 +80,19 @@ const SEEK_PREFIX: &[&str] = &["перемота", "промота"];
 const SEEK_WORDS: &[&str] = &["вперед", "дальше", "скип", "скипни"];
 
 // SeekBackward: отмота(й/ть), назад, обратно, rewind, back.
-// Проверяется по всему тексту до остальных команд: «перемотай назад» — это назад.
+// «Перемотай назад» — это назад, а не вперёд (см. parse_commands).
 const BACK_PREFIX: &[&str] = &["отмота"];
 const BACK_WORDS: &[&str] = &["назад", "обратно", "back", "rewind"];
 
-// TogglePause: пауз(а/у/ы), останов(и/ить/ись), продолж(и/ить/ай), возобнов(и), плей, стоп…
+// SeekStart: «в начало», «с начала», «на начало».
+const START_PHRASES: &[(&str, &str)] = &[("в", "начало"), ("с", "начала"), ("на", "начало")];
+
+// TogglePause: пауз(а/у/ы), останов(и/ить/ись), продолж(и/ить/ай), возобнов(и), плей…
 const PAUSE_PREFIX: &[&str] = &["пауз", "останов", "продолж", "возобнов"];
-const PAUSE_WORDS: &[&str] = &["плей", "play", "pause", "resume", "стоп"];
+const PAUSE_WORDS: &[&str] = &["плей", "play", "pause", "resume"];
+
+// StopPlayback: стоп, stop.
+const STOP_WORDS: &[&str] = &["стоп", "stop"];
 
 // VolumeUp: (по)громче, прибав(ь/ить), увелич(ь/ить), louder, «громкость выше».
 const UP_PREFIX: &[&str] = &["прибав", "увелич"];
@@ -156,63 +165,108 @@ const TAB_PAIRS: &[(&str, &str, Command)] = &[
     ("предыдущ", "вкладк", Command::TabPrev),
 ];
 
-/// Возвращает команду, если в тексте есть её ключевое слово (без учёта активатора).
-/// В самой программе используется только в тестах — рабочий разбор идёт через
-/// `parse_with_wake`.
-#[cfg(test)]
-pub fn parse(text: &str) -> Option<Command> {
-    let norm = normalize(text);
-    let words: Vec<&str> = norm.split_whitespace().collect();
-    parse_words(&words)
-}
-
-/// Разбирает фразу с учётом слова-активатора «Рэм»: команда после него в той же фразе
-/// (`WakeCommand`) или отдельной фразой (`Command` — сработает, если окно уже открыто).
-/// Команда до активатора не считается: «пауза, Рэм» — это только активация.
+/// Разбирает фразу с учётом слова-активатора «Рэм»: команды после него в той же фразе
+/// или отдельно (сработают, если окно активации уже открыто). Команда до активатора
+/// не считается: «пауза, Рэм» — это только активация.
 pub fn parse_with_wake(text: &str) -> Parsed {
     let norm = normalize(text);
     let words: Vec<&str> = norm.split_whitespace().collect();
     if let Some(pos) = words.iter().position(|w| WAKE_WORDS.contains(w)) {
-        return match parse_words(&words[pos + 1..]) {
-            Some(cmd) => Parsed::WakeCommand(cmd),
-            None => Parsed::Wake,
-        };
-    }
-    match parse_words(&words) {
-        Some(cmd) => Parsed::Command(cmd),
-        None => Parsed::None,
+        Parsed {
+            wake: true,
+            commands: parse_commands(&words[pos + 1..]),
+        }
+    } else {
+        Parsed {
+            wake: false,
+            commands: parse_commands(&words),
+        }
     }
 }
 
-/// Команда в уже нормализованных словах. Сначала особые пары («следующая вкладка»),
-/// затем «назад»/«отмотай» (они важнее остальных: «перемотай назад» — это именно
-/// назад), в остальном побеждает самое левое ключевое слово.
-fn parse_words(words: &[&str]) -> Option<Command> {
-    for w in words.windows(2) {
-        for &(a, b, cmd) in TAB_PAIRS {
-            if w[0].starts_with(a) && w[1].starts_with(b) {
-                return Some(cmd);
+/// Все команды в нормализованных словах, в порядке произнесения. Понимает несколько
+/// команд во фразе («пауза и тише»), фразы из двух слов и абсолютную громкость.
+fn parse_commands(words: &[&str]) -> Vec<Command> {
+    let mut out: Vec<Command> = Vec::new();
+    let mut i = 0;
+    while i < words.len() {
+        let word = words[i];
+        let next = words.get(i + 1).copied();
+        let next2 = words.get(i + 2).copied();
+
+        // «Назад» / «отмотай» — всегда назад.
+        if is_back(word) {
+            push_cmd(&mut out, Command::SeekBackward);
+            i += 1;
+            continue;
+        }
+        // Вкладки: «следующая/предыдущая вкладка» (любой падеж — по стемам).
+        if let Some(next) = next
+            && let Some(&(_, _, cmd)) = TAB_PAIRS
+                .iter()
+                .find(|(a, b, _)| word.starts_with(a) && next.starts_with(b))
+        {
+            push_cmd(&mut out, cmd);
+            i += 2;
+            continue;
+        }
+        // Абсолютная громкость: «громкость на 50», «звук 70».
+        if let Some((pct, used)) = parse_set_volume(word, next, next2) {
+            push_cmd(&mut out, Command::SetVolume(pct));
+            i += used;
+            continue;
+        }
+        if let Some(cmd) = match_word(word, next) {
+            // Фраза из двух слов («выключи звук», «громкость выше»), если само слово
+            // команду не даёт.
+            let two_word = match_word(word, None) != Some(cmd);
+            // «Перемотай назад» — это назад, а не вперёд.
+            if cmd == Command::SeekForward && next.is_some_and(is_back) {
+                push_cmd(&mut out, Command::SeekBackward);
+                i += 2;
+            } else {
+                push_cmd(&mut out, cmd);
+                i += if two_word { 2 } else { 1 };
             }
+            continue;
         }
+        i += 1;
     }
+    out
+}
 
-    if words
-        .iter()
-        .any(|&w| starts_with(BACK_PREFIX, w) || BACK_WORDS.contains(&w))
-    {
-        return Some(Command::SeekBackward);
+/// Одинаковые подряд команды схлопываются: «перемотай … вперёд» — один раз, а не два.
+fn push_cmd(out: &mut Vec<Command>, cmd: Command) {
+    if out.last() != Some(&cmd) {
+        out.push(cmd);
     }
+}
 
-    for (i, &word) in words.iter().enumerate() {
-        if let Some(cmd) = match_word(word, words.get(i + 1).copied()) {
-            return Some(cmd);
-        }
+fn is_back(word: &str) -> bool {
+    starts_with(BACK_PREFIX, word) || BACK_WORDS.contains(&word)
+}
+
+/// «Громкость на 50» / «звук 70»: число 0–100 и сколько слов оно занимает.
+fn parse_set_volume(word: &str, next: Option<&str>, next2: Option<&str>) -> Option<(u8, usize)> {
+    if !matches!(word, "громкость" | "звук") {
+        return None;
     }
-    None
+    match next? {
+        "на" => percent(next2?).map(|p| (p, 3)),
+        other => percent(other).map(|p| (p, 2)),
+    }
+}
+
+/// Число 0..=100 из токена («50» → 50); иначе None.
+fn percent(token: &str) -> Option<u8> {
+    if token.is_empty() || !token.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let v: u16 = token.parse().ok()?;
+    (v <= 100).then_some(v as u8)
 }
 
 /// Строчные буквы, «ё» → «е», пунктуация (любой не-буквенный символ) → пробел.
-/// Лишние пробелы схлопываются за счёт `split_whitespace` в `parse`.
 fn normalize(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
@@ -241,6 +295,8 @@ fn match_word(word: &str, next: Option<&str>) -> Option<Command> {
         Some(Command::SeekForward)
     } else if starts_with(PAUSE_PREFIX, word) || PAUSE_WORDS.contains(&word) {
         Some(Command::TogglePause)
+    } else if STOP_WORDS.contains(&word) {
+        Some(Command::StopPlayback)
     } else if starts_with(UP_PREFIX, word)
         || ends(UP_ENDING)
         || UP_WORDS.contains(&word)
@@ -273,6 +329,8 @@ fn match_word(word: &str, next: Option<&str>) -> Option<Command> {
         Some(Command::LockPc)
     } else if pair(DESKTOP_PHRASES) {
         Some(Command::ShowDesktop)
+    } else if pair(START_PHRASES) {
+        Some(Command::SeekStart)
     } else {
         None
     }
@@ -282,240 +340,328 @@ fn match_word(word: &str, next: Option<&str>) -> Option<Command> {
 mod tests {
     use super::*;
 
+    /// Все команды из текста (без учёта активатора).
+    fn all(text: &str) -> Vec<Command> {
+        parse_with_wake(text).commands
+    }
+
+    /// Ровно одна команда из текста без активатора.
+    fn one(text: &str) -> Command {
+        let p = parse_with_wake(text);
+        assert!(!p.wake, "не ждали активатор в «{text}»");
+        assert_eq!(p.commands.len(), 1, "жду одну команду в «{text}»: {:?}", p.commands);
+        p.commands[0]
+    }
+
     #[test]
     fn case_insensitive() {
-        assert_eq!(parse("ПЕРЕМОТАЙ"), Some(Command::SeekForward));
-        assert_eq!(parse("Пауза"), Some(Command::TogglePause));
-        assert_eq!(parse("ГРОМЧЕ!"), Some(Command::VolumeUp));
-        assert_eq!(parse("Тише"), Some(Command::VolumeDown));
-        assert_eq!(parse("НАЗАД"), Some(Command::SeekBackward));
-        assert_eq!(parse("Следующий"), Some(Command::NextTrack));
-        assert_eq!(parse("Быстрее!"), Some(Command::SpeedUp));
+        assert_eq!(one("ПЕРЕМОТАЙ"), Command::SeekForward);
+        assert_eq!(one("Пауза"), Command::TogglePause);
+        assert_eq!(one("ГРОМЧЕ!"), Command::VolumeUp);
+        assert_eq!(one("Тише"), Command::VolumeDown);
+        assert_eq!(one("НАЗАД"), Command::SeekBackward);
+        assert_eq!(one("Следующий"), Command::NextTrack);
+        assert_eq!(one("Быстрее!"), Command::SpeedUp);
     }
 
     #[test]
     fn punctuation_and_spaces() {
-        assert_eq!(parse("  перемотай!!!  "), Some(Command::SeekForward));
-        assert_eq!(parse("...пауза..."), Some(Command::TogglePause));
-        assert_eq!(parse("громче,"), Some(Command::VolumeUp));
-        assert_eq!(parse("??? !!!"), None);
+        assert_eq!(one("  перемотай!!!  "), Command::SeekForward);
+        assert_eq!(one("...пауза..."), Command::TogglePause);
+        assert_eq!(one("громче,"), Command::VolumeUp);
+        assert!(all("??? !!!").is_empty());
     }
 
     #[test]
     fn yo_letter() {
         // «вперёд» после нормализации становится «вперед».
-        assert_eq!(parse("вперёд"), Some(Command::SeekForward));
-        assert_eq!(parse("Вперёд!"), Some(Command::SeekForward));
-        assert_eq!(parse("пауза, вперёд"), Some(Command::TogglePause));
+        assert_eq!(one("Вперёд!"), Command::SeekForward);
+        assert_eq!(all("пауза, вперёд"), vec![Command::TogglePause, Command::SeekForward]);
     }
 
     #[test]
     fn seek_forward() {
-        assert_eq!(parse("перемотай на десять секунд вперёд"), Some(Command::SeekForward));
-        assert_eq!(parse("перемотать"), Some(Command::SeekForward));
-        assert_eq!(parse("перемотаю"), Some(Command::SeekForward));
-        assert_eq!(parse("промотай"), Some(Command::SeekForward));
-        assert_eq!(parse("промотать"), Some(Command::SeekForward));
-        assert_eq!(parse("дальше"), Some(Command::SeekForward));
-        assert_eq!(parse("скип"), Some(Command::SeekForward));
-        assert_eq!(parse("скипни"), Some(Command::SeekForward));
+        assert_eq!(one("перемотай на десять секунд вперёд"), Command::SeekForward);
+        assert_eq!(one("перемотать"), Command::SeekForward);
+        assert_eq!(one("перемотаю"), Command::SeekForward);
+        assert_eq!(one("промотай"), Command::SeekForward);
+        assert_eq!(one("промотать"), Command::SeekForward);
+        assert_eq!(one("дальше"), Command::SeekForward);
+        assert_eq!(one("скип"), Command::SeekForward);
+        assert_eq!(one("скипни"), Command::SeekForward);
     }
 
     #[test]
     fn seek_backward() {
-        assert_eq!(parse("назад"), Some(Command::SeekBackward));
-        assert_eq!(parse("Назад!"), Some(Command::SeekBackward));
-        assert_eq!(parse("отмотай"), Some(Command::SeekBackward));
-        assert_eq!(parse("отмотать немного"), Some(Command::SeekBackward));
-        assert_eq!(parse("обратно"), Some(Command::SeekBackward));
-        assert_eq!(parse("rewind"), Some(Command::SeekBackward));
-        // «перемотай» левее, но «назад» важнее.
-        assert_eq!(parse("перемотай назад"), Some(Command::SeekBackward));
-        assert_eq!(parse("перемотай обратно"), Some(Command::SeekBackward));
+        assert_eq!(one("назад"), Command::SeekBackward);
+        assert_eq!(one("Назад!"), Command::SeekBackward);
+        assert_eq!(one("отмотай"), Command::SeekBackward);
+        assert_eq!(one("отмотать немного"), Command::SeekBackward);
+        assert_eq!(one("обратно"), Command::SeekBackward);
+        assert_eq!(one("rewind"), Command::SeekBackward);
+        // «Перемотай» левее, но «назад» важнее.
+        assert_eq!(one("перемотай назад"), Command::SeekBackward);
+        assert_eq!(one("перемотай обратно"), Command::SeekBackward);
     }
 
     #[test]
     fn toggle_pause() {
-        assert_eq!(parse("поставь на паузу"), Some(Command::TogglePause));
-        assert_eq!(parse("пауза"), Some(Command::TogglePause));
-        assert_eq!(parse("останови"), Some(Command::TogglePause));
-        assert_eq!(parse("остановить запись"), Some(Command::TogglePause));
-        assert_eq!(parse("остановись"), Some(Command::TogglePause));
-        assert_eq!(parse("продолжи"), Some(Command::TogglePause));
-        assert_eq!(parse("продолжай"), Some(Command::TogglePause));
-        assert_eq!(parse("возобнови"), Some(Command::TogglePause));
-        assert_eq!(parse("плей"), Some(Command::TogglePause));
-        assert_eq!(parse("стоп"), Some(Command::TogglePause));
+        assert_eq!(one("поставь на паузу"), Command::TogglePause);
+        assert_eq!(one("пауза"), Command::TogglePause);
+        assert_eq!(one("останови"), Command::TogglePause);
+        assert_eq!(one("остановить запись"), Command::TogglePause);
+        assert_eq!(one("остановись"), Command::TogglePause);
+        assert_eq!(one("продолжи"), Command::TogglePause);
+        assert_eq!(one("продолжай"), Command::TogglePause);
+        assert_eq!(one("возобнови"), Command::TogglePause);
+        assert_eq!(one("плей"), Command::TogglePause);
+    }
+
+    #[test]
+    fn stop_start() {
+        // «Стоп» теперь отдельная команда (VK_MEDIA_STOP), а не пауза.
+        assert_eq!(one("стоп"), Command::StopPlayback);
+        assert_eq!(one("Stop!"), Command::StopPlayback);
+        assert_eq!(one("в начало"), Command::SeekStart);
+        assert_eq!(one("с начала"), Command::SeekStart);
+        assert_eq!(one("на начало"), Command::SeekStart);
+        assert_eq!(one("в начало видео"), Command::SeekStart);
+        assert_eq!(all("в начало и тише"), vec![Command::SeekStart, Command::VolumeDown]);
+    }
+
+    #[test]
+    fn absolute_volume() {
+        assert_eq!(one("громкость на 50"), Command::SetVolume(50));
+        assert_eq!(one("Громкость на 100!"), Command::SetVolume(100));
+        assert_eq!(one("звук на 0"), Command::SetVolume(0));
+        assert_eq!(one("звук 70"), Command::SetVolume(70));
+        assert_eq!(all("громкость на 50 и тише"), vec![Command::SetVolume(50), Command::VolumeDown]);
+        assert!(all("громкость на 150").is_empty());
+        assert!(all("громкость на много").is_empty());
+        // Прежние команды громкости не сломались.
+        assert_eq!(one("громкость выше"), Command::VolumeUp);
+        assert_eq!(one("убавь громкость"), Command::VolumeDown);
+        assert_eq!(one("прибавь звук"), Command::VolumeUp);
+        assert_eq!(one("выключи звук"), Command::ToggleMute);
     }
 
     #[test]
     fn english_keywords() {
-        assert_eq!(parse("play"), Some(Command::TogglePause));
-        assert_eq!(parse("Pause"), Some(Command::TogglePause));
-        assert_eq!(parse("resume"), Some(Command::TogglePause));
-        assert_eq!(parse("louder"), Some(Command::VolumeUp));
-        assert_eq!(parse("quieter"), Some(Command::VolumeDown));
-        assert_eq!(parse("next"), Some(Command::NextTrack));
-        assert_eq!(parse("previous"), Some(Command::PreviousTrack));
-        assert_eq!(parse("mute"), Some(Command::ToggleMute));
-        assert_eq!(parse("unmute"), Some(Command::ToggleMute));
-        assert_eq!(parse("fullscreen"), Some(Command::ToggleFullscreen));
-        assert_eq!(parse("faster"), Some(Command::SpeedUp));
-        assert_eq!(parse("slower"), Some(Command::SpeedDown));
-        assert_eq!(parse("refresh"), Some(Command::RefreshPage));
-        assert_eq!(parse("lock"), Some(Command::LockPc));
+        assert_eq!(one("play"), Command::TogglePause);
+        assert_eq!(one("Pause"), Command::TogglePause);
+        assert_eq!(one("resume"), Command::TogglePause);
+        assert_eq!(one("louder"), Command::VolumeUp);
+        assert_eq!(one("quieter"), Command::VolumeDown);
+        assert_eq!(one("next"), Command::NextTrack);
+        assert_eq!(one("previous"), Command::PreviousTrack);
+        assert_eq!(one("mute"), Command::ToggleMute);
+        assert_eq!(one("unmute"), Command::ToggleMute);
+        assert_eq!(one("fullscreen"), Command::ToggleFullscreen);
+        assert_eq!(one("faster"), Command::SpeedUp);
+        assert_eq!(one("slower"), Command::SpeedDown);
+        assert_eq!(one("refresh"), Command::RefreshPage);
+        assert_eq!(one("lock"), Command::LockPc);
     }
 
     #[test]
     fn volume_up() {
-        assert_eq!(parse("сделай погромче"), Some(Command::VolumeUp));
-        assert_eq!(parse("громче"), Some(Command::VolumeUp));
-        assert_eq!(parse("прибавь звук"), Some(Command::VolumeUp));
-        assert_eq!(parse("прибавить громкости"), Some(Command::VolumeUp));
-        assert_eq!(parse("увеличь громкость"), Some(Command::VolumeUp));
-        assert_eq!(parse("громкость выше"), Some(Command::VolumeUp));
-        assert_eq!(parse("сделай громкость выше"), Some(Command::VolumeUp));
+        assert_eq!(one("сделай погромче"), Command::VolumeUp);
+        assert_eq!(one("громче"), Command::VolumeUp);
+        assert_eq!(one("прибавь звук"), Command::VolumeUp);
+        assert_eq!(one("прибавить громкости"), Command::VolumeUp);
+        assert_eq!(one("увеличь громкость"), Command::VolumeUp);
+        assert_eq!(one("громкость выше"), Command::VolumeUp);
+        assert_eq!(one("сделай громкость выше"), Command::VolumeUp);
     }
 
     #[test]
     fn volume_down() {
-        assert_eq!(parse("звук тише"), Some(Command::VolumeDown));
-        assert_eq!(parse("потише"), Some(Command::VolumeDown));
-        assert_eq!(parse("убавь громкость"), Some(Command::VolumeDown));
-        assert_eq!(parse("убавить звук"), Some(Command::VolumeDown));
-        assert_eq!(parse("уменьши громкость"), Some(Command::VolumeDown));
-        assert_eq!(parse("уменьшить звук"), Some(Command::VolumeDown));
-        assert_eq!(parse("сбавь звук"), Some(Command::VolumeDown));
+        assert_eq!(one("звук тише"), Command::VolumeDown);
+        assert_eq!(one("потише"), Command::VolumeDown);
+        assert_eq!(one("убавь громкость"), Command::VolumeDown);
+        assert_eq!(one("убавить звук"), Command::VolumeDown);
+        assert_eq!(one("уменьши громкость"), Command::VolumeDown);
+        assert_eq!(one("уменьшить звук"), Command::VolumeDown);
+        assert_eq!(one("сбавь звук"), Command::VolumeDown);
     }
 
     #[test]
     fn next_and_previous() {
-        assert_eq!(parse("следующий"), Some(Command::NextTrack));
-        assert_eq!(parse("следующее видео"), Some(Command::NextTrack));
-        assert_eq!(parse("следующая"), Some(Command::NextTrack));
-        assert_eq!(parse("некст"), Some(Command::NextTrack));
-        assert_eq!(parse("предыдущий"), Some(Command::PreviousTrack));
-        assert_eq!(parse("предыдущее"), Some(Command::PreviousTrack));
-        assert_eq!(parse("предыдущую"), Some(Command::PreviousTrack));
-        assert_eq!(parse("prev"), Some(Command::PreviousTrack));
+        assert_eq!(one("следующий"), Command::NextTrack);
+        assert_eq!(one("следующее видео"), Command::NextTrack);
+        assert_eq!(one("следующая"), Command::NextTrack);
+        assert_eq!(one("некст"), Command::NextTrack);
+        assert_eq!(one("предыдущий"), Command::PreviousTrack);
+        assert_eq!(one("предыдущее"), Command::PreviousTrack);
+        assert_eq!(one("предыдущую"), Command::PreviousTrack);
+        assert_eq!(one("prev"), Command::PreviousTrack);
     }
 
     #[test]
     fn toggle_mute() {
-        assert_eq!(parse("выключи звук"), Some(Command::ToggleMute));
-        assert_eq!(parse("Включи звук!"), Some(Command::ToggleMute));
-        assert_eq!(parse("звук выключи"), Some(Command::ToggleMute));
-        assert_eq!(parse("убери звук"), Some(Command::ToggleMute));
-        assert_eq!(parse("верни звук"), Some(Command::ToggleMute));
-        assert_eq!(parse("без звука"), Some(Command::ToggleMute));
-        assert_eq!(parse("заглуши"), Some(Command::ToggleMute));
-        assert_eq!(parse("заглушить звук"), Some(Command::ToggleMute));
-        assert_eq!(parse("тишина"), Some(Command::ToggleMute));
+        assert_eq!(one("выключи звук"), Command::ToggleMute);
+        assert_eq!(one("Включи звук!"), Command::ToggleMute);
+        assert_eq!(one("звук выключи"), Command::ToggleMute);
+        assert_eq!(one("убери звук"), Command::ToggleMute);
+        assert_eq!(one("верни звук"), Command::ToggleMute);
+        assert_eq!(one("без звука"), Command::ToggleMute);
+        assert_eq!(one("заглуши"), Command::ToggleMute);
+        assert_eq!(one("заглушить звук"), Command::ToggleMute);
+        assert_eq!(one("тишина"), Command::ToggleMute);
     }
 
     #[test]
     fn toggle_fullscreen() {
-        assert_eq!(parse("во весь экран"), Some(Command::ToggleFullscreen));
-        assert_eq!(parse("на весь экран"), Some(Command::ToggleFullscreen));
-        assert_eq!(parse("полный экран"), Some(Command::ToggleFullscreen));
-        assert_eq!(parse("полноэкранный"), Some(Command::ToggleFullscreen));
-        assert_eq!(parse("фулскрин"), Some(Command::ToggleFullscreen));
+        assert_eq!(one("во весь экран"), Command::ToggleFullscreen);
+        assert_eq!(one("на весь экран"), Command::ToggleFullscreen);
+        assert_eq!(one("полный экран"), Command::ToggleFullscreen);
+        assert_eq!(one("полноэкранный"), Command::ToggleFullscreen);
+        assert_eq!(one("фулскрин"), Command::ToggleFullscreen);
     }
 
     #[test]
     fn speed_controls() {
-        assert_eq!(parse("быстрее"), Some(Command::SpeedUp));
-        assert_eq!(parse("побыстрее"), Some(Command::SpeedUp));
-        assert_eq!(parse("ускорь"), Some(Command::SpeedUp));
-        assert_eq!(parse("ускорь видео"), Some(Command::SpeedUp));
-        assert_eq!(parse("медленнее"), Some(Command::SpeedDown));
-        assert_eq!(parse("помедленнее"), Some(Command::SpeedDown));
-        assert_eq!(parse("замедли"), Some(Command::SpeedDown));
-        assert_eq!(parse("замедлить видео"), Some(Command::SpeedDown));
+        assert_eq!(one("быстрее"), Command::SpeedUp);
+        assert_eq!(one("побыстрее"), Command::SpeedUp);
+        assert_eq!(one("ускорь"), Command::SpeedUp);
+        assert_eq!(one("ускорь видео"), Command::SpeedUp);
+        assert_eq!(one("медленнее"), Command::SpeedDown);
+        assert_eq!(one("помедленнее"), Command::SpeedDown);
+        assert_eq!(one("замедли"), Command::SpeedDown);
+        assert_eq!(one("замедлить видео"), Command::SpeedDown);
     }
 
     #[test]
     fn tabs() {
-        assert_eq!(parse("следующая вкладка"), Some(Command::TabNext));
-        assert_eq!(parse("следующую вкладку"), Some(Command::TabNext));
-        assert_eq!(parse("переключи на следующую вкладку"), Some(Command::TabNext));
-        assert_eq!(parse("предыдущая вкладка"), Some(Command::TabPrev));
-        assert_eq!(parse("предыдущую вкладку"), Some(Command::TabPrev));
+        assert_eq!(one("следующая вкладка"), Command::TabNext);
+        assert_eq!(one("следующую вкладку"), Command::TabNext);
+        assert_eq!(one("переключи на следующую вкладку"), Command::TabNext);
+        assert_eq!(one("предыдущая вкладка"), Command::TabPrev);
+        assert_eq!(one("предыдущую вкладку"), Command::TabPrev);
         // Без слова «вкладка» — обычные команды треков.
-        assert_eq!(parse("следующий"), Some(Command::NextTrack));
-        assert_eq!(parse("следующая"), Some(Command::NextTrack));
-        assert_eq!(parse("предыдущий"), Some(Command::PreviousTrack));
-        assert_eq!(parse("вкладка"), None);
+        assert_eq!(one("следующий"), Command::NextTrack);
+        assert_eq!(one("следующая"), Command::NextTrack);
+        assert_eq!(one("предыдущий"), Command::PreviousTrack);
+        assert!(all("вкладка").is_empty());
     }
 
     #[test]
     fn desktop_lock_refresh() {
-        assert_eq!(parse("сверни всё"), Some(Command::ShowDesktop));
-        assert_eq!(parse("Сверни все окна!"), Some(Command::ShowDesktop));
-        assert_eq!(parse("разверни всё"), Some(Command::ShowDesktop));
-        assert_eq!(parse("на рабочий стол"), Some(Command::ShowDesktop));
-        assert_eq!(parse("рабочий стол"), Some(Command::ShowDesktop));
-        assert_eq!(parse("заблокируй"), Some(Command::LockPc));
-        assert_eq!(parse("заблокируй компьютер"), Some(Command::LockPc));
-        assert_eq!(parse("заблокировать экран"), Some(Command::LockPc));
-        assert_eq!(parse("обнови"), Some(Command::RefreshPage));
-        assert_eq!(parse("обнови страницу"), Some(Command::RefreshPage));
+        assert_eq!(one("сверни всё"), Command::ShowDesktop);
+        assert_eq!(one("Сверни все окна!"), Command::ShowDesktop);
+        assert_eq!(one("разверни всё"), Command::ShowDesktop);
+        assert_eq!(one("на рабочий стол"), Command::ShowDesktop);
+        assert_eq!(one("рабочий стол"), Command::ShowDesktop);
+        assert_eq!(one("заблокируй"), Command::LockPc);
+        assert_eq!(one("заблокируй компьютер"), Command::LockPc);
+        assert_eq!(one("заблокировать экран"), Command::LockPc);
+        assert_eq!(one("обнови"), Command::RefreshPage);
+        assert_eq!(one("обнови страницу"), Command::RefreshPage);
     }
 
     #[test]
     fn no_command() {
-        assert_eq!(parse("привет как дела"), None);
-        assert_eq!(parse("громкость"), None);
-        assert_eq!(parse("выше"), None);
-        assert_eq!(parse("hello world"), None);
-        assert_eq!(parse(""), None);
-        assert_eq!(parse("   "), None);
+        assert!(all("привет как дела").is_empty());
+        assert!(all("громкость").is_empty());
+        assert!(all("выше").is_empty());
+        assert!(all("hello world").is_empty());
+        assert!(all("").is_empty());
+        assert!(all("   ").is_empty());
         // Слова, лишь похожие на ключевые, не срабатывают.
-        assert_eq!(parse("паутина, перемотка, стопка"), None);
-        assert_eq!(parse("выключи свет"), None);
-        assert_eq!(parse("экран"), None);
-        assert_eq!(parse("включи"), None);
-        assert_eq!(parse("звук"), None);
-        assert_eq!(parse("сверни"), None);
-        assert_eq!(parse("рабочий"), None);
-        assert_eq!(parse("обновление"), None);
-        assert_eq!(parse("ускорение"), None);
-        assert_eq!(parse("замедление"), None);
-        assert_eq!(parse("заблокирован"), None);
+        assert!(all("паутина, перемотка, стопка").is_empty());
+        assert!(all("выключи свет").is_empty());
+        assert!(all("экран").is_empty());
+        assert!(all("включи").is_empty());
+        assert!(all("звук").is_empty());
+        assert!(all("сверни").is_empty());
+        assert!(all("рабочий").is_empty());
+        assert!(all("обновление").is_empty());
+        assert!(all("ускорение").is_empty());
+        assert!(all("замедление").is_empty());
+        assert!(all("заблокирован").is_empty());
     }
 
     #[test]
-    fn leftmost_command_wins() {
-        assert_eq!(parse("громче пауза"), Some(Command::VolumeUp));
-        assert_eq!(parse("пауза громче"), Some(Command::TogglePause));
-        assert_eq!(parse("тише, перемотай"), Some(Command::VolumeDown));
-        assert_eq!(parse("перемотай, тише"), Some(Command::SeekForward));
-        assert_eq!(parse("громкость выше, пауза"), Some(Command::VolumeUp));
-        assert_eq!(parse("пауза, громкость выше"), Some(Command::TogglePause));
-        assert_eq!(parse("следующий, громче"), Some(Command::NextTrack));
-        assert_eq!(parse("громче, следующий"), Some(Command::VolumeUp));
-        assert_eq!(parse("быстрее, пауза"), Some(Command::SpeedUp));
-        // «Назад» важнее всего остального, где бы ни стояло.
-        assert_eq!(parse("пауза, назад"), Some(Command::SeekBackward));
-        assert_eq!(parse("назад пауза"), Some(Command::SeekBackward));
+    fn multiple_commands_in_order() {
+        use Command::*;
+        assert_eq!(all("громче пауза"), vec![VolumeUp, TogglePause]);
+        assert_eq!(all("пауза громче"), vec![TogglePause, VolumeUp]);
+        assert_eq!(all("тише, перемотай"), vec![VolumeDown, SeekForward]);
+        assert_eq!(all("перемотай, тише"), vec![SeekForward, VolumeDown]);
+        assert_eq!(all("громкость выше, пауза"), vec![VolumeUp, TogglePause]);
+        assert_eq!(all("пауза, громкость выше"), vec![TogglePause, VolumeUp]);
+        assert_eq!(all("следующий, громче"), vec![NextTrack, VolumeUp]);
+        assert_eq!(all("громче, следующий"), vec![VolumeUp, NextTrack]);
+        assert_eq!(all("быстрее, пауза"), vec![SpeedUp, TogglePause]);
+        assert_eq!(all("пауза, назад"), vec![TogglePause, SeekBackward]);
+        assert_eq!(all("назад пауза"), vec![SeekBackward, TogglePause]);
+        // Одинаковые подряд команды схлопываются в одну.
+        assert_eq!(all("громче и громче"), vec![VolumeUp]);
+        // Целая фраза с активатором: «Рэм, пауза и тише».
+        assert_eq!(all("Рэм, пауза и тише"), vec![TogglePause, VolumeDown]);
+        assert_eq!(
+            all("Рэм, громкость на 50 и пауза"),
+            vec![SetVolume(50), TogglePause]
+        );
+        assert_eq!(all("стоп и назад"), vec![StopPlayback, SeekBackward]);
+    }
+
+    #[test]
+    fn wake_word() {
+        use Command as C;
+        let wake = |cmds: &[C]| Parsed { wake: true, commands: cmds.to_vec() };
+        let plain = |cmds: &[C]| Parsed { wake: false, commands: cmds.to_vec() };
+
+        assert_eq!(parse_with_wake("Рэм"), wake(&[]));
+        assert_eq!(parse_with_wake("Рэм."), wake(&[]));
+        assert_eq!(parse_with_wake("рем"), wake(&[]));
+        assert_eq!(parse_with_wake("рым"), wake(&[]));
+        assert_eq!(parse_with_wake("Рэм, пауза"), wake(&[C::TogglePause]));
+        assert_eq!(parse_with_wake("Рэм пауза"), wake(&[C::TogglePause]));
+        assert_eq!(
+            parse_with_wake("Рэм, пауза и тише"),
+            wake(&[C::TogglePause, C::VolumeDown])
+        );
+        // Так распознаватель иногда пишет «Рэм, пауза» через дефис.
+        assert_eq!(parse_with_wake("Рым-пауза."), wake(&[C::TogglePause]));
+        assert_eq!(
+            parse_with_wake("Рэм, перемотай на десять секунд вперёд"),
+            wake(&[C::SeekForward])
+        );
+        assert_eq!(parse_with_wake("Рэм, выключи звук"), wake(&[C::ToggleMute]));
+        assert_eq!(parse_with_wake("Рэм, назад"), wake(&[C::SeekBackward]));
+        assert_eq!(parse_with_wake("Рэм, следующая вкладка"), wake(&[C::TabNext]));
+        assert_eq!(parse_with_wake("Рэм, громкость на 30"), wake(&[C::SetVolume(30)]));
+        // Команда без активатора — отдельный случай.
+        assert_eq!(parse_with_wake("пауза"), plain(&[C::TogglePause]));
+        assert_eq!(parse_with_wake("перемотай"), plain(&[C::SeekForward]));
+        // Активатор без команды и команда до активатора — только активация.
+        assert_eq!(parse_with_wake("Рэм, привет"), wake(&[]));
+        assert_eq!(parse_with_wake("пауза, Рэм"), wake(&[]));
+        assert_eq!(parse_with_wake("просто текст"), plain(&[]));
+        // «рэм»/«рем» внутри слова — не активатор.
+        assert_eq!(parse_with_wake("рэмонт"), plain(&[]));
+        assert_eq!(parse_with_wake("ремонт"), plain(&[]));
     }
 
     #[test]
     fn hotwords_are_parsed() {
+        use Command::*;
         let expected = [
-            Command::SeekForward,
-            Command::SeekBackward,
-            Command::TogglePause,
-            Command::VolumeUp,
-            Command::VolumeDown,
-            Command::NextTrack,
-            Command::PreviousTrack,
-            Command::ToggleMute,
-            Command::ToggleFullscreen,
-            Command::SpeedUp,
-            Command::SpeedDown,
-            Command::RefreshPage,
-            Command::LockPc,
+            SeekForward,
+            SeekBackward,
+            TogglePause,
+            StopPlayback,
+            VolumeUp,
+            VolumeDown,
+            NextTrack,
+            PreviousTrack,
+            ToggleMute,
+            ToggleFullscreen,
+            SpeedUp,
+            SpeedDown,
+            RefreshPage,
+            LockPc,
         ];
         // Слова-команды из hotwords разбираются в свои команды.
         let command_words: Vec<&&str> = HOTWORDS
@@ -527,41 +673,10 @@ mod tests {
             .collect();
         assert_eq!(command_words.len(), expected.len());
         for (word, cmd) in command_words.into_iter().zip(expected) {
-            assert_eq!(parse(word), Some(cmd), "hotword «{word}»");
+            assert_eq!(one(word), cmd, "hotword «{word}»");
         }
-        // Слово-активатор тоже в hotwords: оно даёт Wake, а не команду.
+        // Слово-активатор тоже в hotwords: оно даёт wake, а не команду.
         assert!(HOTWORDS.iter().any(|w| WAKE_WORDS.contains(&w.to_lowercase().as_str())));
-        assert_eq!(parse_with_wake("рэм"), Parsed::Wake);
-    }
-
-    #[test]
-    fn wake_word() {
-        use Command as C;
-        use Parsed::{Command as Cmd, None as Nothing, Wake, WakeCommand};
-        assert_eq!(parse_with_wake("Рэм"), Wake);
-        assert_eq!(parse_with_wake("Рэм."), Wake);
-        assert_eq!(parse_with_wake("рем"), Wake);
-        assert_eq!(parse_with_wake("рым"), Wake);
-        // Так распознаватель иногда пишет «Рэм, пауза» через дефис.
-        assert_eq!(parse_with_wake("Рым-пауза."), WakeCommand(C::TogglePause));
-        assert_eq!(parse_with_wake("Рэм, пауза"), WakeCommand(C::TogglePause));
-        assert_eq!(parse_with_wake("Рэм пауза"), WakeCommand(C::TogglePause));
-        assert_eq!(
-            parse_with_wake("Рэм, перемотай на десять секунд вперёд"),
-            WakeCommand(C::SeekForward)
-        );
-        assert_eq!(parse_with_wake("Рэм, выключи звук"), WakeCommand(C::ToggleMute));
-        assert_eq!(parse_with_wake("Рэм, назад"), WakeCommand(C::SeekBackward));
-        assert_eq!(parse_with_wake("Рэм, следующая вкладка"), WakeCommand(C::TabNext));
-        // Команда без активатора — отдельный вариант.
-        assert_eq!(parse_with_wake("пауза"), Cmd(C::TogglePause));
-        assert_eq!(parse_with_wake("перемотай"), Cmd(C::SeekForward));
-        // Активатор без команды и команда до активатора — только активация.
-        assert_eq!(parse_with_wake("Рэм, привет"), Wake);
-        assert_eq!(parse_with_wake("пауза, Рэм"), Wake);
-        assert_eq!(parse_with_wake("просто текст"), Nothing);
-        // «рэм»/«рем» внутри слова — не активатор.
-        assert_eq!(parse_with_wake("рэмонт"), Nothing);
-        assert_eq!(parse_with_wake("ремонт"), Nothing);
+        assert_eq!(parse_with_wake("рэм"), Parsed { wake: true, commands: vec![] });
     }
 }
