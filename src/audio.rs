@@ -20,14 +20,30 @@ use rubato::{Fft, FixedSync, Resampler};
 const TARGET_RATE: u32 = 16_000;
 /// Кадр VAD: 256 сэмплов = 16 мс при 16 кГц.
 const FRAME: usize = 256;
-/// Score кадра >= порога в Idle — начало сегмента. Порог выше, чем у продолжения:
-/// после ФВЧ гул/шум даёт максимум ~0.57, а речь — 0.7–0.95.
-const START_THRESHOLD: f32 = 0.65;
-/// Score кадра >= порога в активном сегменте — речь (счётчик voiced, сброс тишины).
-const SPEECH_THRESHOLD: f32 = 0.5;
-/// Score кадра < порога — тишина; между порогами кадр нейтральный (не речь и не тишина):
-/// так слабая/тихая речь не обрывается раньше времени.
-const SILENCE_THRESHOLD: f32 = 0.4;
+// --- Автокалибровка VAD по шуму комнаты ----------------------------------------
+// Earshot даёт score кадра 0..1; абсолютные пороги зависят от микрофона и шума в комнате.
+// Поэтому пороги считаются от оценки фона: тихий микрофон → чувствительнее, шумный → строже.
+
+/// Оценка фонового шума (средний score в тишине) в начале работы. При 0.30 пороги
+/// совпадают с прежними фиксированными: старт 0.65, речь 0.50, тишина 0.40.
+const NOISE_INIT: f32 = 0.30;
+/// Автокалибровка: доля разницы, на которую оценка шума тянется к score тихого кадра.
+/// Вверх — медленно (чтобы речь не задирала оценку), вниз — быстрее.
+const NOISE_ALPHA_UP: f32 = 0.004;
+const NOISE_ALPHA_DOWN: f32 = 0.02;
+/// Пределы оценки шума.
+const NOISE_MIN: f32 = 0.08;
+const NOISE_MAX: f32 = 0.55;
+/// Пороги как смещения от шума и их пределы. Шум 0.30 → 0.65 / 0.50 / 0.40.
+const START_OFFSET: f32 = 0.35;
+const START_MIN: f32 = 0.55;
+const START_MAX: f32 = 0.85;
+const SPEECH_OFFSET: f32 = 0.20;
+const SPEECH_MIN: f32 = 0.40;
+const SPEECH_MAX: f32 = 0.70;
+const SILENCE_OFFSET: f32 = 0.10;
+const SILENCE_MIN: f32 = 0.30;
+const SILENCE_MAX: f32 = 0.60;
 /// Пре-ролл: сколько держать кадров до начала речи, мс.
 const PRE_ROLL_MS: usize = 256;
 /// Столько тишины подряд завершает сегмент, мс. Основной путь команд — ранний
@@ -37,7 +53,7 @@ const SILENCE_MS: usize = 300;
 const PARTIAL_MS: usize = 120;
 /// Максимальная длина сегмента, мс: дальше отрезаем и отправляем.
 const MAX_SEGMENT_MS: usize = 8_000;
-/// Минимум речи (кадров со score >= SPEECH_THRESHOLD) в сегменте, мс.
+/// Минимум речи (кадров со score >= порога речи) в сегменте, мс.
 const MIN_SPEECH_MS: usize = 150;
 /// Сколько оставить после последнего громкого кадра при обрезке хвоста, мс.
 const TAIL_MS: usize = 200;
@@ -458,14 +474,16 @@ struct Segmenter {
     segment: Vec<[f32; FRAME]>,
     /// Идёт ли сейчас запись сегмента.
     active: bool,
-    /// Кадров с score >= SPEECH_THRESHOLD в текущем сегменте.
+    /// Кадров с score >= порога речи в текущем сегменте.
     voiced: usize,
-    /// Кадров тишины (score < SILENCE_THRESHOLD) подряд в текущем сегменте.
+    /// Кадров тишины (score < порога тишины) подряд в текущем сегменте.
     quiet: usize,
     /// Длина сегмента (в кадрах) до конца последнего громкого кадра.
     last_loud: usize,
     /// Сколько кадров сегмента уже отдано в `Event::Partial`.
     partial_at: usize,
+    /// Оценка фонового шума (автокалибровка порогов по тишине).
+    noise: f32,
     /// Канал событий для главного потока.
     tx: Sender<Event>,
 }
@@ -480,15 +498,31 @@ impl Segmenter {
             quiet: 0,
             last_loud: 0,
             partial_at: 0,
+            noise: NOISE_INIT,
             tx,
         }
+    }
+
+    /// Порог старта сегмента в Idle: следует за шумом комнаты.
+    fn start_threshold(&self) -> f32 {
+        (self.noise + START_OFFSET).clamp(START_MIN, START_MAX)
+    }
+
+    /// Порог речи в активном сегменте (score >= — voiced).
+    fn speech_threshold(&self) -> f32 {
+        (self.noise + SPEECH_OFFSET).clamp(SPEECH_MIN, SPEECH_MAX)
+    }
+
+    /// Порог тишины (score < — копим тишину); между порогами кадр нейтральный.
+    fn silence_threshold(&self) -> f32 {
+        (self.noise + SILENCE_OFFSET).clamp(SILENCE_MIN, SILENCE_MAX)
     }
 
     /// Обрабатывает очередной кадр с его score. Возвращает false, если канал закрыт.
     fn frame(&mut self, frame: [f32; FRAME], score: f32) -> bool {
         if !self.active {
             // Idle: копим пре-ролл; уверенно громкий кадр запускает сегмент.
-            if score >= START_THRESHOLD {
+            if score >= self.start_threshold() {
                 // Сообщаем сразу: главный поток начнёт распознавать сегмент, пока человек говорит.
                 if self.tx.send(Event::SpeechStarted).is_err() {
                     return false;
@@ -503,6 +537,10 @@ impl Segmenter {
                 // Первый снимок — сразу, не дожидаясь тишины.
                 return self.send_partial();
             }
+            // Автокалибровка по шуму комнаты: в тишине оценка тянется к текущему score,
+            // пороги следуют за ней (тихий микрофон — чувствительнее, шумный — строже).
+            let alpha = if score > self.noise { NOISE_ALPHA_UP } else { NOISE_ALPHA_DOWN };
+            self.noise = (self.noise + (score - self.noise) * alpha).clamp(NOISE_MIN, NOISE_MAX);
             if self.preroll.len() == PRE_ROLL_FRAMES {
                 self.preroll.pop_front();
             }
@@ -510,16 +548,18 @@ impl Segmenter {
             return true;
         }
 
-        // Speech: копим кадры, считаем речь и тишину.
+        // Speech: копим кадры, считаем речь и тишину. Оценка шума в речи не меняется.
         self.segment.push(frame);
-        if score >= SPEECH_THRESHOLD {
+        let speech_th = self.speech_threshold();
+        let silence_th = self.silence_threshold();
+        if score >= speech_th {
             self.voiced += 1;
             self.quiet = 0;
             self.last_loud = self.segment.len();
-        } else if score < SILENCE_THRESHOLD {
+        } else if score < silence_th {
             self.quiet += 1;
         }
-        // 0.4..0.5 — нейтральный кадр: счётчики не меняются.
+        // Между порогами — нейтральный кадр: счётчики не меняются.
 
         if self.quiet >= SILENCE_FRAMES {
             // Конец по тишине: оставляем TAIL_MS после последнего громкого кадра.
@@ -825,5 +865,94 @@ mod tests {
         assert!(s.frame(tag_frame(0), 0.1));
         // На старте речи отправить SpeechStarted некуда — просим поток завершиться.
         assert!(!s.frame(tag_frame(1), 0.8));
+    }
+
+    // --- Автокалибровка VAD по шуму комнаты ---
+
+    #[test]
+    fn segmenter_quiet_mic_gets_more_sensitive() {
+        let (tx, rx) = channel();
+        let mut s = Segmenter::new(tx);
+        // Тихая комната / тихий микрофон: score шума ~0.15; 3 секунды тишины.
+        for i in 0..190 {
+            assert!(s.frame(tag_frame(i % 50), 0.15));
+        }
+        assert!(s.noise < 0.22, "оценка шума должна опуститься: {}", s.noise);
+        assert!(s.start_threshold() < 0.59, "порог старта: {}", s.start_threshold());
+        // Слабоватая речь 0.58 раньше не дотянула бы до 0.65, а теперь запускает сегмент.
+        assert!(s.frame(tag_frame(100), 0.58));
+        let ev = drain(&rx);
+        assert!(matches!(&ev[0], Event::SpeechStarted));
+        assert!(s.active);
+    }
+
+    #[test]
+    fn segmenter_noisy_room_gets_stricter() {
+        let (tx, rx) = channel();
+        let mut s = Segmenter::new(tx);
+        // Шумная комната: score шума ~0.45; 10 секунд тишины — оценка ползёт вверх.
+        for i in 0..625 {
+            assert!(s.frame(tag_frame(i % 50), 0.45));
+        }
+        assert!(s.noise > 0.42, "оценка шума должна подняться: {}", s.noise);
+        assert!(s.start_threshold() > 0.75, "порог старта: {}", s.start_threshold());
+        assert!(drain(&rx).is_empty());
+        // 0.70 старый порог 0.65 бы пропустил, а подобранный — нет.
+        assert!(s.frame(tag_frame(100), 0.70));
+        assert!(!s.active);
+        // Уверенная речь 0.86 запускает сегмент.
+        assert!(s.frame(tag_frame(101), 0.86));
+        assert!(s.active);
+    }
+
+    #[test]
+    fn segmenter_noise_is_frozen_during_speech() {
+        let (tx, rx) = channel();
+        let mut s = Segmenter::new(tx);
+        let before = s.noise;
+        // Громкая речь и нейтральные кадры внутри сегмента оценку шума не меняют.
+        for i in 0..12 {
+            assert!(s.frame(tag_frame(i), 0.8));
+        }
+        for i in 0..8 {
+            assert!(s.frame(tag_frame(50 + i), 0.45));
+        }
+        assert_eq!(s.noise, before);
+        for i in 0..SILENCE_FRAMES {
+            assert!(s.frame(tag_frame(100 + i), 0.1));
+        }
+        assert!(!s.active);
+        let _ = drain(&rx);
+        // Снова Idle — оценка шума опять обновляется (вниз, к тишине).
+        assert!(s.frame(tag_frame(200), 0.1));
+        assert!(s.noise < before, "после речи шум снова оценивается: {}", s.noise);
+    }
+
+    #[test]
+    fn segmenter_thresholds_are_clamped() {
+        // Нулевой шум: оценка упирается в NOISE_MIN, пороги — в минимумы.
+        let (tx, rx) = channel();
+        let mut s = Segmenter::new(tx);
+        for _ in 0..2000 {
+            assert!(s.frame(tag_frame(0), 0.0));
+        }
+        assert!((s.noise - NOISE_MIN).abs() < 1e-4, "noise={}", s.noise);
+        assert_eq!(s.start_threshold(), START_MIN);
+        assert_eq!(s.speech_threshold(), SPEECH_MIN);
+        assert_eq!(s.silence_threshold(), SILENCE_MIN);
+        drop(rx);
+
+        // Шум 0.55: оценка упирается в NOISE_MAX, пороги — в максимумы.
+        let (tx, rx) = channel();
+        let mut s = Segmenter::new(tx);
+        for _ in 0..4000 {
+            // 0.55 ниже стартового порога 0.65, поэтому сегмент не начинается.
+            assert!(s.frame(tag_frame(0), 0.55));
+        }
+        assert!((s.noise - NOISE_MAX).abs() < 1e-4, "noise={}", s.noise);
+        assert_eq!(s.start_threshold(), START_MAX);
+        assert_eq!(s.speech_threshold(), SPEECH_MAX);
+        assert_eq!(s.silence_threshold(), SILENCE_MAX);
+        assert!(drain(&rx).is_empty());
     }
 }
