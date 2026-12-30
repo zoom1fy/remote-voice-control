@@ -15,25 +15,25 @@ use commands::{Command, Parsed};
 /// Разобранные аргументы командной строки.
 #[derive(Debug, PartialEq, Eq)]
 enum Cli {
-    /// Без аргументов — слушать микрофон и выполнять команды.
-    Listen,
+    /// Слушать микрофон и выполнять команды; модель распознавания — `model`.
+    Listen { model: String },
     Help,
     Test(Command),
-    Wav(String),
+    Wav { path: String, model: String },
 }
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     match parse_args(&args) {
-        Ok(Cli::Listen) => {
-            if let Err(e) = listen() {
+        Ok(Cli::Listen { model }) => {
+            if let Err(e) = listen(&model) {
                 eprintln!("[voice-cmd] ошибка: {e:#}");
                 process::exit(1);
             }
         }
         Ok(Cli::Help) => print_help(),
-        Ok(Cli::Wav(path)) => {
-            if let Err(e) = transcribe_wav(&path) {
+        Ok(Cli::Wav { path, model }) => {
+            if let Err(e) = transcribe_wav(&path, &model) {
                 eprintln!("[voice-cmd] ошибка: {e:#}");
                 process::exit(1);
             }
@@ -53,12 +53,32 @@ fn main() {
 }
 
 /// Разбирает аргументы (без имени программы). Err — текст ошибки для лога.
+/// Глобальный флаг `--model ИМЯ` (или `--model=ИМЯ`) можно ставить в любом месте.
 fn parse_args(args: &[String]) -> Result<Cli, String> {
-    let a: Vec<&str> = args.iter().map(String::as_str).collect();
-    match a.as_slice() {
-        [] => Ok(Cli::Listen),
+    let mut model = recognizer::DEFAULT_MODEL.to_string();
+    let mut rest: Vec<&str> = Vec::new();
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        let s = arg.as_str();
+        if s == "--model" {
+            let val = it.next().ok_or("после --model нужно имя модели")?;
+            model = val.clone();
+        } else if let Some(val) = s.strip_prefix("--model=") {
+            if val.is_empty() {
+                return Err("пустое имя модели: --model=".into());
+            }
+            model = val.to_string();
+        } else {
+            rest.push(s);
+        }
+    }
+    match rest.as_slice() {
+        [] => Ok(Cli::Listen { model }),
         ["-h" | "--help" | "help"] => Ok(Cli::Help),
-        ["wav", path] => Ok(Cli::Wav((*path).to_string())),
+        ["wav", path] => Ok(Cli::Wav {
+            path: (*path).to_string(),
+            model,
+        }),
         // `test vol 50` — абсолютная громкость 0–100.
         ["test", "vol", pct] => {
             let n: u8 = pct
@@ -72,7 +92,7 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
             .map(Cli::Test)
             .ok_or_else(|| format!("неизвестная команда test: {what}")),
         ["test", ..] => Err("не указана команда для test".into()),
-        _ => Err(format!("неизвестные аргументы: {}", a.join(" "))),
+        _ => Err(format!("неизвестные аргументы: {}", rest.join(" "))),
     }
 }
 
@@ -103,12 +123,15 @@ fn test_command(what: &str) -> Option<Command> {
 
 fn print_help() {
     println!("voice-cmd — голосовое управление плеером и звуком (Windows)\n");
-    println!("  voice-cmd                 слушать микрофон и выполнять команды");
+    println!("  voice-cmd [--model ИМЯ]   слушать микрофон и выполнять команды");
+    println!("      модели: gigaam-v4 (по умолчанию, русский+английский),");
+    println!("      gigaam-v3-ctc (для слабых ПК: быстрее, чуть менее точно, без hotwords),");
+    println!("      gigaam-v3, parakeet-ultra, whisper-turbo и другие из каталога wavo");
     println!("  voice-cmd test <команда>  проверить действие:");
     println!("      pause | stop | up | down | mute | seek | back | start | next | prev | fullscreen");
     println!("      faster | slower | tabnext | tabprev | desktop | refresh | lock");
     println!("  voice-cmd test vol <0-100>  выставить громкость");
-    println!("  voice-cmd wav <файл.wav>  распознать WAV (16 кГц, моно, PCM16) без выполнения");
+    println!("  voice-cmd wav <файл.wav> [--model ИМЯ]  распознать WAV (16 кГц, моно, PCM16)");
     println!("  voice-cmd -h | --help     показать эту справку\n");
     println!("Команды принимаются только после слова-активатора «Рэм» (оно же в одной фразе:");
     println!("«Рэм, пауза»). Активация действует 5 с, после команды закрывается — это защищает");
@@ -133,7 +156,7 @@ fn print_help() {
 
 /// Отладочный режим: распознать WAV-файл (16 кГц, моно, PCM16) и показать текст и
 /// разобранные команды, ничего не выполняя. Удобно проверять модель без микрофона.
-fn transcribe_wav(path: &str) -> anyhow::Result<()> {
+fn transcribe_wav(path: &str, model: &str) -> anyhow::Result<()> {
     let mut reader = hound::WavReader::open(path).with_context(|| format!("открываю {path}"))?;
     let spec = reader.spec();
     anyhow::ensure!(
@@ -151,7 +174,7 @@ fn transcribe_wav(path: &str) -> anyhow::Result<()> {
         .map(|s| s.map(|v| v as f32 / 32768.0))
         .collect::<Result<_, _>>()?;
 
-    let recognizer = recognizer::Recognizer::load()?;
+    let recognizer = recognizer::Recognizer::load(model)?;
     let t = Instant::now();
     let text = recognizer.transcribe(&pcm)?;
     println!("«{}» ({} мс)", text.trim(), t.elapsed().as_millis());
@@ -180,8 +203,8 @@ fn usage_error() -> ! {
     process::exit(2);
 }
 
-fn listen() -> anyhow::Result<()> {
-    let recognizer = recognizer::Recognizer::load()?;
+fn listen(model: &str) -> anyhow::Result<()> {
+    let recognizer = recognizer::Recognizer::load(model)?;
     let events = audio::start()?;
     eprintln!("[voice-cmd] слушаю… Скажи «Рэм», затем команду (Ctrl+C — выход)");
 
@@ -436,13 +459,26 @@ mod tests {
 
     #[test]
     fn cli_parsing() {
-        assert_eq!(parse_args(&a(&[])), Ok(Cli::Listen));
+        let listen = |m: &str| Ok(Cli::Listen { model: m.to_string() });
+        let wav = |p: &str, m: &str| Ok(Cli::Wav { path: p.to_string(), model: m.to_string() });
+        let def = recognizer::DEFAULT_MODEL;
+
+        assert_eq!(parse_args(&a(&[])), listen(def));
         assert_eq!(parse_args(&a(&["-h"])), Ok(Cli::Help));
         assert_eq!(parse_args(&a(&["--help"])), Ok(Cli::Help));
         assert_eq!(parse_args(&a(&["help"])), Ok(Cli::Help));
+        assert_eq!(parse_args(&a(&["wav", "file.wav"])), wav("file.wav", def));
+
+        // Выбор модели: --model ИМЯ и --model=ИМЯ, в любом месте аргументов.
+        assert_eq!(parse_args(&a(&["--model", "gigaam-v3-ctc"])), listen("gigaam-v3-ctc"));
+        assert_eq!(parse_args(&a(&["--model=gigaam-v3-ctc"])), listen("gigaam-v3-ctc"));
         assert_eq!(
-            parse_args(&a(&["wav", "file.wav"])),
-            Ok(Cli::Wav("file.wav".into()))
+            parse_args(&a(&["--model", "gigaam-v3-ctc", "wav", "a.wav"])),
+            wav("a.wav", "gigaam-v3-ctc")
+        );
+        assert_eq!(
+            parse_args(&a(&["wav", "a.wav", "--model=gigaam-v3-ctc"])),
+            wav("a.wav", "gigaam-v3-ctc")
         );
 
         // Все имена для `test <команда>` из справки.
@@ -484,6 +520,8 @@ mod tests {
         assert!(parse_args(&a(&["wav"])).is_err());
         assert!(parse_args(&a(&["wav", "a", "b"])).is_err());
         assert!(parse_args(&a(&["unknown"])).is_err());
+        assert!(parse_args(&a(&["--model"])).is_err());
+        assert!(parse_args(&a(&["--model="])).is_err());
         assert!(parse_args(&a(&["test", "nope"])).unwrap_err().contains("nope"));
     }
 }
