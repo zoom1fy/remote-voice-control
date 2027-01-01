@@ -3,6 +3,7 @@ mod audio;
 mod commands;
 mod recognizer;
 mod sound;
+mod update;
 
 use std::{
     env, process,
@@ -18,11 +19,16 @@ enum Cli {
     /// Слушать микрофон и выполнять команды; модель распознавания — `model`.
     Listen { model: String },
     Help,
+    Version,
     Test(Command),
     Wav { path: String, model: String },
+    /// Проверить обновления и установить новую версию (`--force` — переустановить текущую).
+    Update { force: bool },
 }
 
 fn main() {
+    // Хвосты прошлого автообновления (voice-cmd.exe.old / .new) убираем при старте.
+    update::cleanup_old();
     let args: Vec<String> = env::args().skip(1).collect();
     match parse_args(&args) {
         Ok(Cli::Listen { model }) => {
@@ -32,6 +38,7 @@ fn main() {
             }
         }
         Ok(Cli::Help) => print_help(),
+        Ok(Cli::Version) => println!("voice-cmd {}", update::current_version()),
         Ok(Cli::Wav { path, model }) => {
             if let Err(e) = transcribe_wav(&path, &model) {
                 eprintln!("[voice-cmd] ошибка: {e:#}");
@@ -42,6 +49,15 @@ fn main() {
             Ok(()) => println!("ok"),
             Err(e) => {
                 eprintln!("[cmd] {cmd:?} — ошибка: {e}");
+                process::exit(1);
+            }
+        },
+        Ok(Cli::Update { force }) => match update::check_and_install(update::current_version(), force)
+        {
+            Ok(Some(tag)) => println!("обновлено до {tag}; перезапустите voice-cmd"),
+            Ok(None) => println!("установлена последняя версия {}", update::current_version()),
+            Err(e) => {
+                eprintln!("[update] ошибка: {e:#}");
                 process::exit(1);
             }
         },
@@ -75,6 +91,9 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
     match rest.as_slice() {
         [] => Ok(Cli::Listen { model }),
         ["-h" | "--help" | "help"] => Ok(Cli::Help),
+        ["-V" | "--version" | "version"] => Ok(Cli::Version),
+        ["update"] => Ok(Cli::Update { force: false }),
+        ["update", "--force"] => Ok(Cli::Update { force: true }),
         ["wav", path] => Ok(Cli::Wav {
             path: (*path).to_string(),
             model,
@@ -132,6 +151,8 @@ fn print_help() {
     println!("      faster | slower | tabnext | tabprev | desktop | refresh | lock");
     println!("  voice-cmd test vol <0-100>  выставить громкость");
     println!("  voice-cmd wav <файл.wav> [--model ИМЯ]  распознать WAV (16 кГц, моно, PCM16)");
+    println!("  voice-cmd update [--force]  проверить и установить обновление с GitHub");
+    println!("  voice-cmd -V | --version  показать версию");
     println!("  voice-cmd -h | --help     показать эту справку\n");
     println!("Команды принимаются только после слова-активатора «Рэм» (оно же в одной фразе:");
     println!("«Рэм, пауза»). Активация действует 5 с, после команды закрывается — это защищает");
@@ -204,6 +225,8 @@ fn usage_error() -> ! {
 }
 
 fn listen(model: &str) -> anyhow::Result<()> {
+    // Фоновая проверка обновлений: не блокирует старт, молчит при недоступной сети.
+    update::spawn_background_check();
     let recognizer = recognizer::Recognizer::load(model)?;
     let events = audio::start()?;
     eprintln!("[voice-cmd] слушаю… Скажи «Рэм», затем команду (Ctrl+C — выход)");
@@ -470,6 +493,12 @@ mod tests {
         assert_eq!(parse_args(&a(&["--help"])), Ok(Cli::Help));
         assert_eq!(parse_args(&a(&["help"])), Ok(Cli::Help));
         assert_eq!(parse_args(&a(&["wav", "file.wav"])), wav("file.wav", def));
+        // Версия и обновление.
+        assert_eq!(parse_args(&a(&["--version"])), Ok(Cli::Version));
+        assert_eq!(parse_args(&a(&["-V"])), Ok(Cli::Version));
+        assert_eq!(parse_args(&a(&["update"])), Ok(Cli::Update { force: false }));
+        assert_eq!(parse_args(&a(&["update", "--force"])), Ok(Cli::Update { force: true }));
+        assert!(parse_args(&a(&["update", "--nope"])).is_err());
 
         // Выбор модели: --model ИМЯ и --model=ИМЯ, в любом месте аргументов.
         assert_eq!(parse_args(&a(&["--model", "gigaam-v3-ctc"])), listen("gigaam-v3-ctc"));

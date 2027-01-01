@@ -1436,13 +1436,15 @@ checksum = "b8c0a043c9540bae7c578c88f91dda8bd82e59ae27c21baca69c8b191aaf5a6e"
 
 [[package]]
 name = "voice-cmd"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "cpal",
  "earshot",
  "hound",
  "rubato",
+ "serde_json",
+ "ureq",
  "wavo",
  "windows",
 ]
