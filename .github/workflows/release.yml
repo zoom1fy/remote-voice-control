@@ -1,0 +1,80 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check tag matches Cargo.toml version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $cargo = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          $tag = "${{ github.ref_name }}".TrimStart('v')
+          Write-Host "Cargo.toml: $cargo, tag: $tag"
+          if ($cargo -ne $tag) {
+            Write-Error "Тег v$tag не совпадает с версией в Cargo.toml ($cargo). Поднимите версию в Cargo.toml или поправьте тег."
+            exit 1
+          }
+
+      - name: Tests
+        run: cargo test --locked
+
+      - name: Build release
+        run: cargo build --release --locked
+
+      - name: Portable package
+        shell: pwsh
+        run: |
+          $pkg = "dist\voice-cmd-windows-x64"
+          New-Item -ItemType Directory -Force $pkg | Out-Null
+          Copy-Item target\release\voice-cmd.exe $pkg\
+          Copy-Item README.md, LICENSE $pkg\
+          Compress-Archive -Path "$pkg\*" -DestinationPath dist\voice-cmd-windows-x64-portable.zip -Force
+          $hash = (Get-FileHash target\release\voice-cmd.exe -Algorithm SHA256).Hash.ToLower()
+          "$hash  voice-cmd.exe" | Set-Content dist\voice-cmd.exe.sha256 -Encoding ascii
+          Get-ChildItem dist | Select-Object Name, Length | Format-Table -AutoSize
+          Write-Host "SHA256 voice-cmd.exe: $hash"
+
+      - name: Upload portable build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: voice-cmd-windows-x64-portable
+          path: |
+            dist/voice-cmd-windows-x64-portable.zip
+            dist/voice-cmd.exe.sha256
+            target/release/voice-cmd.exe
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $files = @(
+            "dist\voice-cmd-windows-x64-portable.zip",
+            "target\release\voice-cmd.exe",
+            "dist\voice-cmd.exe.sha256"
+          )
+          if (gh release view $tag 2>$null) {
+            gh release upload $tag $files --clobber
+          } else {
+            gh release create $tag $files --title "voice-cmd $tag" --generate-notes
+          }

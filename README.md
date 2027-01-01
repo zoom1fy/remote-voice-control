@@ -36,6 +36,30 @@ cargo build --release
 
 Если установлен CLI `wavo`, модель можно скачать заранее (необязательно): `wavo pull gigaam-v4`.
 
+## Обновление
+
+Портативная версия сама проверяет обновления на GitHub: при запуске в фоне сверяется последний релиз, и если он новее — скачивается новый `voice-cmd.exe` и подменяет старый (заработает со следующего запуска; `voice-cmd.exe.old` удаляется при старте). Фоновая проверка не блокирует запуск и молчит, если сети нет; отключается переменной окружения `VOICE_CMD_NO_UPDATE=1`.
+
+Вручную:
+
+```powershell
+.\target\release\voice-cmd.exe update           # проверить и установить обновление
+.\target\release\voice-cmd.exe update --force   # переустановить текущую версию
+.\target\release\voice-cmd.exe --version        # показать версию
+```
+
+## Релизы и портативная сборка
+
+Воркфлоу **Release** (`.github/workflows/release.yml`) запускается на тег `v*` или вручную (`workflow_dispatch`): проверяет, что тег совпадает с версией в `Cargo.toml`, гоняет тесты, собирает release и упаковывает портативную версию — `voice-cmd-windows-x64-portable.zip` (`voice-cmd.exe` + `README.md` + `LICENSE`). На тег создаётся GitHub Release с ассетами: zip, отдельный `voice-cmd.exe` (его скачивает автообновление) и `voice-cmd.exe.sha256`. Артефакт сборки доступен и во вкладке Actions.
+
+Выпустить новую версию:
+
+```powershell
+# поднять version в Cargo.toml (например 1.0.1), закоммитить, затем:
+git tag v1.0.1
+git push origin v1.0.1
+```
+
 ## Запуск
 
 ```powershell
