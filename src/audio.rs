@@ -35,22 +35,26 @@ const NOISE_ALPHA_DOWN: f32 = 0.02;
 const NOISE_MIN: f32 = 0.08;
 const NOISE_MAX: f32 = 0.55;
 /// Пороги как смещения от шума и их пределы. Шум 0.30 → 0.65 / 0.50 / 0.40.
+/// Минимумы речи/тишины — не ниже 0.45/0.40: иначе на тихом микрофоне затухающий
+/// после речи score earshot (0.3–0.5) считался бы речью/нейтралью и конец фразы
+/// (запасной путь) заметно запаздывал бы.
 const START_OFFSET: f32 = 0.35;
 const START_MIN: f32 = 0.55;
 const START_MAX: f32 = 0.85;
 const SPEECH_OFFSET: f32 = 0.20;
-const SPEECH_MIN: f32 = 0.40;
+const SPEECH_MIN: f32 = 0.45;
 const SPEECH_MAX: f32 = 0.70;
 const SILENCE_OFFSET: f32 = 0.10;
-const SILENCE_MIN: f32 = 0.30;
+const SILENCE_MIN: f32 = 0.40;
 const SILENCE_MAX: f32 = 0.60;
 /// Пре-ролл: сколько держать кадров до начала речи, мс.
 const PRE_ROLL_MS: usize = 256;
 /// Столько тишины подряд завершает сегмент, мс. Основной путь команд — ранний
 /// (Partial), это запасной срок для фраз, не сработавших по ходу речи.
 const SILENCE_MS: usize = 300;
-/// Как часто во время речи отдавать снимок сегмента для раннего распознавания, мс.
-const PARTIAL_MS: usize = 120;
+/// Как часто во время речи отдавать снимок сегмента для раннего распознавания, мс
+/// (96 мс = 6 кадров: подтверждение из двух снимков приходит быстрее).
+const PARTIAL_MS: usize = 96;
 /// Максимальная длина сегмента, мс: дальше отрезаем и отправляем.
 const MAX_SEGMENT_MS: usize = 8_000;
 /// Минимум речи (кадров со score >= порога речи) в сегменте, мс.
@@ -78,7 +82,7 @@ const fn frames(ms: usize) -> usize {
 
 const PRE_ROLL_FRAMES: usize = frames(PRE_ROLL_MS); // 16 кадров
 const SILENCE_FRAMES: usize = frames(SILENCE_MS); // 19 кадров
-const PARTIAL_FRAMES: usize = frames(PARTIAL_MS); // 8 кадров (128 мс)
+const PARTIAL_FRAMES: usize = frames(PARTIAL_MS); // 6 кадров (96 мс)
 const MAX_SEGMENT_FRAMES: usize = frames(MAX_SEGMENT_MS); // 500 кадров
 const MIN_SPEECH_FRAMES: usize = frames(MIN_SPEECH_MS); // 10 кадров
 const TAIL_FRAMES: usize = frames(TAIL_MS); // 13 кадров

@@ -208,7 +208,9 @@ fn listen(model: &str) -> anyhow::Result<()> {
     let events = audio::start()?;
     eprintln!("[voice-cmd] слушаю… Скажи «Рэм», затем команду (Ctrl+C — выход)");
 
-    const COOLDOWN: Duration = Duration::from_millis(1500);
+    // Эхо своей команды приходит в первые ~0,3–0,6 с; 1 с хватает, а быстрые
+    // следующие команды уже не теряются.
+    const COOLDOWN: Duration = Duration::from_millis(1000);
     /// Сколько действует активация после слова «Рэм».
     const WAKE_WINDOW: Duration = Duration::from_secs(5);
     let mut last: Option<Instant> = None;
